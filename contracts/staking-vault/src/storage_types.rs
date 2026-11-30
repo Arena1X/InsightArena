@@ -44,8 +44,13 @@ pub struct PoolState {
     pub total_shares: i128,
     /// Accumulated rewards per share, scaled by `ACC_PRECISION`.
     pub acc_reward_per_share: i128,
-    /// Rewards received but not yet distributed (when `total_shares == 0`).
+    /// Rewards received but not yet distributed (when `total_shares == 0`),
+    /// plus whole-unit distribution leftovers carried to the next distribution.
     pub pending_rewards: i128,
+    /// Sub-unit distribution leftover in scaled units (`0..ACC_PRECISION`),
+    /// carried into the next distribution so accrual never drifts.
+    /// See [`crate::config`] for the precision guarantees.
+    pub reward_remainder: i128,
 }
 
 /// A single staker's position.
@@ -59,12 +64,30 @@ pub struct Position {
     pub shares: i128,
     /// Ledger timestamp when the lock expires and unstaking is allowed.
     pub unlock_at: u64,
-    /// Reward debt — bookkeeping for the accumulator model.
+    /// Reward debt — bookkeeping for the accumulator model, in scaled units
+    /// (token units × `ACC_PRECISION`) so earned sub-unit fractions carry
+    /// across settlements.
     pub reward_debt: i128,
     /// Timestamp when unlock was requested (0 if not requested).
     pub unlock_requested_at: u64,
     /// Amount pending unlock (0 if not unlocking).
     pub pending_unlock_amount: i128,
+}
+
+/// A pending cooldown unstake (issue #2198).
+///
+/// Created by `request_unstake`: the requested amount is removed from the
+/// staker's position (it stops earning rewards) and parked here until
+/// `available_at`, when `complete_unstake` pays it out.
+#[contracttype]
+#[derive(Clone)]
+pub struct UnstakeRequest {
+    /// Principal waiting to be paid out.
+    pub amount: i128,
+    /// Ledger timestamp when the request was made.
+    pub requested_at: u64,
+    /// Ledger timestamp from which `complete_unstake` is allowed.
+    pub available_at: u64,
 }
 
 /// A configured lock tier: longer locks earn a higher boost multiplier.
@@ -93,6 +116,10 @@ pub enum DataKey {
     LockTiers,
     /// Unbonding configuration for early-exit penalties.
     UnbondingConfig,
+    /// Seconds between `request_unstake` and `complete_unstake` (issue #2198).
+    UnstakeCooldown,
+    /// Per-staker pending [`UnstakeRequest`] (issue #2198).
+    UnstakeRequest(Address),
 }
 
 /// Extend the TTL of a staker's `Position` entry so it never expires while
