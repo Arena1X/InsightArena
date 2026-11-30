@@ -172,7 +172,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       scheduleDismiss(id, duration);
       return id;
     },
-    [scheduleDismiss],
+    [dismiss, scheduleDismiss],
   );
 
   const pause = useCallback((id: string) => clearTimer(id), [clearTimer]);
