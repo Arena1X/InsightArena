@@ -846,6 +846,32 @@ impl CreatorEventManagerContract {
         admin::get_prediction_lock_lead_seconds(&env)
     }
 
+    /// Configure the prediction edit grace window (seconds before
+    /// `match_time`) after which existing predictions can no longer be
+    /// edited (#2205). Only the admin may call this. The window is bounded;
+    /// once set, every match's edit deadline becomes `match_time - grace`.
+    ///
+    /// # Panics
+    /// * `"unauthorized"` — caller is not the admin.
+    /// * `"invalid_edit_grace_window"` — the window is outside the allowed
+    ///   `[MIN_PREDICTION_EDIT_GRACE_SECONDS, MAX_PREDICTION_EDIT_GRACE_SECONDS]`
+    ///   bounds.
+    pub fn set_prediction_edit_grace_seconds(env: Env, caller: Address, grace_seconds: u64) {
+        match admin::set_prediction_edit_grace_seconds(&env, caller, grace_seconds) {
+            Ok(()) => {}
+            Err(AdminError::Unauthorized) => panic!("unauthorized"),
+            Err(AdminError::InvalidEditGraceWindow) => panic!("invalid_edit_grace_window"),
+            Err(_) => panic!("unexpected_error"),
+        }
+    }
+
+    /// Return the configured prediction edit grace window (seconds), or `0`
+    /// when it has never been configured (the per-match `prediction_lock_time`
+    /// governs the edit deadline in that case).
+    pub fn get_prediction_edit_grace_seconds(env: Env) -> u64 {
+        admin::get_prediction_edit_grace_seconds(&env).unwrap_or(0)
+    }
+
     /// Retrieve all matches for an event, sorted by `match_time` ascending.
     ///
     /// Returns a `Vec<Match>` containing every match that belongs to the given
@@ -1588,6 +1614,40 @@ impl CreatorEventManagerContract {
         }
     }
 
+    /// Configure the per-source stake-weights used by weighted match-result
+    /// consensus (#weighted-oracle). `weights[i]` is the weight for
+    /// `sources[i]`; each source's proposal then contributes its weight toward
+    /// an event's consensus threshold instead of a flat single vote. Sources
+    /// without a configured weight contribute a weight of one, preserving the
+    /// original equal-weight behaviour. Only the admin may call this.
+    ///
+    /// # Panics
+    /// * `"unauthorized"` — caller is not the admin.
+    /// * `"invalid_oracle_weight"` — `sources` and `weights` differ in length
+    ///   (or are empty), a weight is `0` or exceeds the maximum, or `sources`
+    ///   contains a duplicate address.
+    pub fn configure_oracle_weights(
+        env: Env,
+        caller: Address,
+        sources: Vec<Address>,
+        weights: Vec<u32>,
+    ) {
+        match oracle::configure_oracle_weights(&env, caller, sources, weights) {
+            Ok(()) => {}
+            Err(oracle::OracleError::Unauthorized) => panic!("unauthorized"),
+            Err(oracle::OracleError::InvalidOracleWeight) => panic!("invalid_oracle_weight"),
+            Err(_) => panic!("unexpected_error"),
+        }
+    }
+
+    /// Return the total configured oracle stake-weight — the maximum weighted
+    /// agreement a match can reach, and the upper bound for an event's
+    /// consensus threshold (#weighted-oracle). Equals the number of configured
+    /// sources when no per-source weights have been set.
+    pub fn get_total_oracle_weight(env: Env) -> u32 {
+        oracle::total_oracle_weight(&env)
+    }
+
     /// Configure the oracle consensus threshold for a single event (#2202):
     /// the number of distinct oracle sources that must agree on a scoreline
     /// before `propose_match_result` finalizes one of its matches. Only the
@@ -1598,7 +1658,8 @@ impl CreatorEventManagerContract {
     /// * `"unauthorized"` — caller is not the admin.
     /// * `"event_not_found"` — no event exists with the given ID.
     /// * `"invalid_consensus_threshold"` — `threshold` is `0` or exceeds the
-    ///   number of configured oracle sources.
+    ///   total configured oracle stake-weight (the source count when no
+    ///   per-source weights are set).
     pub fn set_event_consensus_threshold(
         env: Env,
         caller: Address,

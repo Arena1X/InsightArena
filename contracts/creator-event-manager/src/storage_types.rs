@@ -46,6 +46,15 @@ pub const FINALIZATION_CHALLENGE_WINDOW_SECONDS: u64 = 86_400; // 1 day
 /// a result does not restart it, so a result can never be kept contestable
 /// indefinitely.
 pub const MATCH_RESULT_OVERTURN_WINDOW_SECONDS: u64 = 86_400; // 1 day
+/// Smallest edit grace window (seconds before `match_time`) that may be
+/// configured via `admin::set_prediction_edit_grace_seconds` (#2205). A
+/// positive lower bound guarantees the window always closes strictly before
+/// match start, leaving no path to edit a prediction at kickoff.
+pub const MIN_PREDICTION_EDIT_GRACE_SECONDS: u64 = 60; // 1 minute
+/// Largest edit grace window (seconds before `match_time`) that may be
+/// configured via `admin::set_prediction_edit_grace_seconds` (#2205). Caps how
+/// far ahead of a match edits are frozen so the window stays meaningful.
+pub const MAX_PREDICTION_EDIT_GRACE_SECONDS: u64 = 86_400; // 1 day
 /// Valid predicted outcome symbols
 pub const OUTCOME_TEAM_A: &str = "TEAM_A";
 pub const OUTCOME_TEAM_B: &str = "TEAM_B";
@@ -55,6 +64,18 @@ pub const OUTCOME_DRAW: &str = "DRAW";
 /// result can be finalized. Configurable per match via
 /// [`DataKey::MatchQuorum`].
 pub const DEFAULT_ORACLE_QUORUM: u32 = 1;
+
+/// Weight assigned to an oracle source that has no explicitly configured
+/// stake-weight. One keeps an un-weighted source counting exactly as a single
+/// vote, so a deployment that never calls `oracle::configure_oracle_weights`
+/// behaves identically to the original equal-weight consensus (#weighted-oracle).
+pub const DEFAULT_ORACLE_WEIGHT: u32 = 1;
+
+/// Upper bound on any single oracle source's configured stake-weight. Weights
+/// must lie in `1..=MAX_ORACLE_WEIGHT`; a `0` weight (a source that can never
+/// contribute) and anything above this cap are rejected so the weighted sum
+/// stays comfortably within `u32` for any realistic source set.
+pub const MAX_ORACLE_WEIGHT: u32 = 1_000_000;
 
 /// Points awarded for predicting the correct 1X2 result (wrong scoreline)
 pub const POINTS_CORRECT_RESULT: u32 = 1;
@@ -445,6 +466,12 @@ pub enum DataKey {
     /// `oracle::configure_oracle_sources`.
     OracleMinSources,
 
+    /// Per-source stake-weights for weighted match-result consensus → a
+    /// `Map<Address, u32>` from an oracle source to its configured weight.
+    /// Sources absent from the map contribute [`DEFAULT_ORACLE_WEIGHT`].
+    /// Written by `oracle::configure_oracle_weights`.
+    OracleWeights,
+
     /// Vec<OracleSubmission> of numeric values submitted by authorized
     /// oracle sources for a match  (match_id). Written by
     /// `oracle::submit_oracle_value`.
@@ -490,6 +517,15 @@ pub enum DataKey {
     /// must be placed. `0` (default) means predictions lock exactly at
     /// `match_time`. Written by `admin::set_prediction_lock_lead_seconds`.
     PredictionLockLeadSeconds,
+
+    /// Edit grace window (seconds before `match_time`) after which predictions
+    /// can no longer be edited (#2205). Absent (default) means the per-match
+    /// `prediction_lock_time` governs the edit deadline instead. When set, it
+    /// is bounded to
+    /// `[MIN_PREDICTION_EDIT_GRACE_SECONDS, MAX_PREDICTION_EDIT_GRACE_SECONDS]`
+    /// and the edit deadline becomes `match_time - grace`. Written by
+    /// `admin::set_prediction_edit_grace_seconds`.
+    PredictionEditGraceSeconds,
 
     // ── Oracle consensus result proposals (#1698) ────────────────────────────
     /// Vec<MatchResultSubmission> of scoreline proposals submitted by
