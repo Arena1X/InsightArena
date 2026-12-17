@@ -590,6 +590,75 @@ pub fn challenge_finalization(
 }
 
 // ---------------------------------------------------------------------------
+// Per-event verification badge (#2399)
+// ---------------------------------------------------------------------------
+
+/// Set the verification badge for an event.
+///
+/// The badge is a simple boolean flag that a designated verifier (any address
+/// in the configured verifier signer set, or the admin) stamps onto an event
+/// to record its verified status on-chain.
+///
+/// Setting the badge to `false` explicitly clears a previously set badge.
+/// Only the admin or a configured verifier signer may call this.
+///
+/// # Errors
+/// * [`VerificationError::Unauthorized`] — caller is neither the admin nor a
+///   configured verifier signer.
+/// * [`VerificationError::EventNotFound`] — no event exists for `event_id`.
+///
+/// # Events
+/// Emits `(Symbol("verification"), Symbol("badge_set"))` with data
+/// `(event_id, badge)`.
+pub fn set_event_badge(
+    env: &Env,
+    verifier: Address,
+    event_id: u64,
+    badge: bool,
+) -> Result<(), VerificationError> {
+    verifier.require_auth();
+
+    // Authorization: admin or any configured verifier signer.
+    let is_admin = env
+        .storage()
+        .persistent()
+        .get::<DataKey, Address>(&DataKey::Admin(verifier.clone()))
+        .is_some();
+
+    let is_verifier_signer = crate::admin::get_verifier_signers(env)
+        .iter()
+        .any(|addr| addr == verifier);
+
+    if !is_admin && !is_verifier_signer {
+        return Err(VerificationError::Unauthorized);
+    }
+
+    if crate::storage::get_event(env, event_id).is_err() {
+        return Err(VerificationError::EventNotFound);
+    }
+
+    crate::storage::set_event_verification_badge(env, event_id, badge);
+
+    env.events().publish(
+        (
+            Symbol::new(env, "verification"),
+            Symbol::new(env, "badge_set"),
+        ),
+        (event_id, badge),
+    );
+
+    Ok(())
+}
+
+/// Return the verification badge for an event.
+///
+/// Public view — no authentication required. Returns `false` for any event
+/// whose badge has never been set.
+pub fn get_event_badge(env: &Env, event_id: u64) -> bool {
+    crate::storage::get_event_verification_badge(env, event_id)
+}
+
+// ---------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------
 
