@@ -1527,6 +1527,40 @@ impl CreatorEventManagerContract {
         }
     }
 
+    /// Configure the per-source stake-weights used by weighted match-result
+    /// consensus (#weighted-oracle). `weights[i]` is the weight for
+    /// `sources[i]`; each source's proposal then contributes its weight toward
+    /// an event's consensus threshold instead of a flat single vote. Sources
+    /// without a configured weight contribute a weight of one, preserving the
+    /// original equal-weight behaviour. Only the admin may call this.
+    ///
+    /// # Panics
+    /// * `"unauthorized"` — caller is not the admin.
+    /// * `"invalid_oracle_weight"` — `sources` and `weights` differ in length
+    ///   (or are empty), a weight is `0` or exceeds the maximum, or `sources`
+    ///   contains a duplicate address.
+    pub fn configure_oracle_weights(
+        env: Env,
+        caller: Address,
+        sources: Vec<Address>,
+        weights: Vec<u32>,
+    ) {
+        match oracle::configure_oracle_weights(&env, caller, sources, weights) {
+            Ok(()) => {}
+            Err(oracle::OracleError::Unauthorized) => panic!("unauthorized"),
+            Err(oracle::OracleError::InvalidOracleWeight) => panic!("invalid_oracle_weight"),
+            Err(_) => panic!("unexpected_error"),
+        }
+    }
+
+    /// Return the total configured oracle stake-weight — the maximum weighted
+    /// agreement a match can reach, and the upper bound for an event's
+    /// consensus threshold (#weighted-oracle). Equals the number of configured
+    /// sources when no per-source weights have been set.
+    pub fn get_total_oracle_weight(env: Env) -> u32 {
+        oracle::total_oracle_weight(&env)
+    }
+
     /// Configure the oracle consensus threshold for a single event (#2202):
     /// the number of distinct oracle sources that must agree on a scoreline
     /// before `propose_match_result` finalizes one of its matches. Only the
@@ -1537,7 +1571,8 @@ impl CreatorEventManagerContract {
     /// * `"unauthorized"` — caller is not the admin.
     /// * `"event_not_found"` — no event exists with the given ID.
     /// * `"invalid_consensus_threshold"` — `threshold` is `0` or exceeds the
-    ///   number of configured oracle sources.
+    ///   total configured oracle stake-weight (the source count when no
+    ///   per-source weights are set).
     pub fn set_event_consensus_threshold(
         env: Env,
         caller: Address,

@@ -56,6 +56,18 @@ pub const OUTCOME_DRAW: &str = "DRAW";
 /// [`DataKey::MatchQuorum`].
 pub const DEFAULT_ORACLE_QUORUM: u32 = 1;
 
+/// Weight assigned to an oracle source that has no explicitly configured
+/// stake-weight. One keeps an un-weighted source counting exactly as a single
+/// vote, so a deployment that never calls `oracle::configure_oracle_weights`
+/// behaves identically to the original equal-weight consensus (#weighted-oracle).
+pub const DEFAULT_ORACLE_WEIGHT: u32 = 1;
+
+/// Upper bound on any single oracle source's configured stake-weight. Weights
+/// must lie in `1..=MAX_ORACLE_WEIGHT`; a `0` weight (a source that can never
+/// contribute) and anything above this cap are rejected so the weighted sum
+/// stays comfortably within `u32` for any realistic source set.
+pub const MAX_ORACLE_WEIGHT: u32 = 1_000_000;
+
 /// Points awarded for predicting the correct 1X2 result (wrong scoreline)
 pub const POINTS_CORRECT_RESULT: u32 = 1;
 /// Points awarded for predicting the exact scoreline (in addition to result points)
@@ -444,6 +456,12 @@ pub enum DataKey {
     /// submissions can be aggregated into a median. Written by
     /// `oracle::configure_oracle_sources`.
     OracleMinSources,
+
+    /// Per-source stake-weights for weighted match-result consensus → a
+    /// `Map<Address, u32>` from an oracle source to its configured weight.
+    /// Sources absent from the map contribute [`DEFAULT_ORACLE_WEIGHT`].
+    /// Written by `oracle::configure_oracle_weights`.
+    OracleWeights,
 
     /// Vec<OracleSubmission> of numeric values submitted by authorized
     /// oracle sources for a match  (match_id). Written by
