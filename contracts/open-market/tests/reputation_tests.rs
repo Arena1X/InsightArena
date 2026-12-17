@@ -1170,3 +1170,28 @@ fn set_season_decay_config_rejects_bps_above_10000() {
     });
     assert!(matches!(result, Err(InsightArenaError::InvalidInput)));
 }
+
+// ── Reset isolation between creators (#2368) ─────────────────────────────────
+
+/// Resetting one creator's stats must not alter another creator's stats.
+#[test]
+fn test_reset_creator_stats_does_not_affect_other_creators() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _oracle, _) = deploy(&env);
+    let creator_a = Address::generate(&env);
+    let creator_b = Address::generate(&env);
+
+    client.create_market(&creator_a, &default_params(&env));
+    client.create_market(&creator_b, &default_params(&env));
+
+    let b_before = client.get_creator_stats(&creator_b);
+    assert_eq!(b_before.markets_created, 1);
+
+    client.reset_creator_stats(&admin, &creator_a);
+
+    assert_eq!(client.get_creator_stats(&creator_a).markets_created, 0);
+    let b_after = client.get_creator_stats(&creator_b);
+    assert_eq!(b_after.markets_created, b_before.markets_created);
+    assert_eq!(b_after.reputation_score, b_before.reputation_score);
+}
