@@ -647,3 +647,12 @@ fn set_volume_fee_config_fails_when_paused() {
     let result = client.try_update_volume_fee_config(&admin, &current);
     assert!(matches!(result, Err(Ok(InsightArenaError::Paused))));
 }
+
+#[test]
+fn update_protocol_fee_accepts_zero_bps() {
+    let env = Env::default();
+    let (client, _admin, _oracle) = deploy_initialized(&env);
+
+    client.update_protocol_fee(&0_u32);
+    assert_eq!(client.get_config().protocol_fee_bps, 0);
+}
