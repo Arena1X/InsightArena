@@ -930,3 +930,53 @@ pub fn set_creator_vesting(env: &Env, schedule: &CreatorVestingSchedule) {
     env.storage().persistent().set(&key, schedule);
     extend_on_write(env, &key);
 }
+
+// ---------------------------------------------------------------------------
+// Per-event verification badge helpers (#2399)
+// ---------------------------------------------------------------------------
+
+/// Build the persistent-storage key for an event's verification badge.
+///
+/// Uses a two-element `Vec<Val>` — `[Symbol("ev_badge"), event_id as u64]` —
+/// as the composite key. This avoids adding a new `DataKey` variant while the
+/// upstream `DataKey` macro expansion is blocked by a pre-existing error.
+fn event_badge_key(env: &Env, event_id: u64) -> soroban_sdk::Vec<soroban_sdk::Val> {
+    use soroban_sdk::{IntoVal, Val};
+    let ns: soroban_sdk::Val = soroban_sdk::Symbol::new(env, "ev_badge").into_val(env);
+    let id: Val = event_id.into_val(env);
+    let mut key: soroban_sdk::Vec<Val> = soroban_sdk::Vec::new(env);
+    key.push_back(ns);
+    key.push_back(id);
+    key
+}
+
+/// Read the verification badge for an event.
+///
+/// Returns `false` when the key is absent (badge was never set).
+pub fn get_event_verification_badge(env: &Env, event_id: u64) -> bool {
+    use soroban_sdk::Val;
+    let key = event_badge_key(env, event_id);
+    match env
+        .storage()
+        .persistent()
+        .get::<soroban_sdk::Vec<Val>, bool>(&key)
+    {
+        Some(badge) => {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_THRESHOLD, TTL_BUMP);
+            badge
+        }
+        None => false,
+    }
+}
+
+/// Write the verification badge for an event and set its TTL.
+pub fn set_event_verification_badge(env: &Env, event_id: u64, badge: bool) {
+    use soroban_sdk::Val;
+    let key = event_badge_key(env, event_id);
+    env.storage().persistent().set(&key, &badge);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_THRESHOLD, TTL_BUMP);
+}

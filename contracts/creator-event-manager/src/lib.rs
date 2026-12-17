@@ -517,6 +517,32 @@ impl CreatorEventManagerContract {
         verification::get_match_verification_count(&env, match_id)
     }
 
+    /// Set the verification badge on an event (#2399).
+    ///
+    /// `verifier` must be either the contract admin or one of the addresses
+    /// in the configured verifier signer set (see `set_verifier_config`).
+    /// Pass `true` to stamp the event as verified, `false` to clear the badge.
+    ///
+    /// # Panics
+    /// * `"unauthorized"` — caller is neither the admin nor a configured verifier signer.
+    /// * `"event_not_found"` — no event exists with the given ID.
+    pub fn set_event_badge(env: Env, verifier: Address, event_id: u64, badge: bool) {
+        match verification::set_event_badge(&env, verifier, event_id, badge) {
+            Ok(()) => {}
+            Err(VerificationError::Unauthorized) => panic!("unauthorized"),
+            Err(VerificationError::EventNotFound) => panic!("event_not_found"),
+            Err(_) => panic!("unexpected_error"),
+        }
+    }
+
+    /// Return the verification badge for an event (#2399).
+    ///
+    /// Public view — no authentication required. Returns `false` for any
+    /// event whose badge has never been set.
+    pub fn get_event_badge(env: Env, event_id: u64) -> bool {
+        verification::get_event_badge(&env, event_id)
+    }
+
     // =========================================================================
     // Event management (#794–#797)
     // =========================================================================
