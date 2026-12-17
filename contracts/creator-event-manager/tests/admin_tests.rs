@@ -739,3 +739,194 @@ fn test_double_nominate_rejected() {
     client.nominate_admin(&admin, &nominee);
     client.nominate_admin(&admin, &nominee2);
 }
+
+// ===========================================================================
+// #2400 — Scoped admin roles
+// ===========================================================================
+//
+// Role discriminants:  1 = OracleAdmin,  2 = FeeAdmin
+
+/// A scoped admin can only perform its scope's actions.
+///
+/// Grant FeeAdmin to `fee_admin`; verify it can call `update_creation_fee`
+/// but cannot call `configure_oracle_sources` (OracleAdmin scope).
+#[test]
+fn test_fee_admin_can_update_creation_fee() {
+    let (env, client, _contract_id) = setup();
+    let (admin, ai_agent, treasury, xlm_token) = make_addresses(&env);
+    env.mock_all_auths();
+
+    client.initialize(&admin, &ai_agent, &treasury, &xlm_token, &1_000_000i128);
+
+    let fee_admin = Address::generate(&env);
+    client.grant_role(&admin, &fee_admin, &2u64); // FeeAdmin
+
+    // FeeAdmin can update the creation fee.
+    client.update_creation_fee(&fee_admin, &2_000_000i128);
+    assert_eq!(client.get_creation_fee(), 2_000_000i128);
+}
+
+/// An out-of-scope action is rejected.
+///
+/// An address holding FeeAdmin must not be able to call
+/// `configure_oracle_sources`, which requires OracleAdmin or super-admin.
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_fee_admin_cannot_configure_oracle_sources() {
+    let (env, client, _contract_id) = setup();
+    let (admin, ai_agent, treasury, xlm_token) = make_addresses(&env);
+    env.mock_all_auths();
+
+    client.initialize(&admin, &ai_agent, &treasury, &xlm_token, &1_000_000i128);
+
+    let fee_admin = Address::generate(&env);
+    client.grant_role(&admin, &fee_admin, &2u64); // FeeAdmin only
+
+    // Build a minimal valid oracle-sources list.
+    let mut sources = Vec::new(&env);
+    sources.push_back(Address::generate(&env));
+
+    // Must panic — FeeAdmin is out-of-scope for oracle configuration.
+    client.configure_oracle_sources(&fee_admin, &sources, &1u32);
+}
+
+/// Super-admin can grant and revoke scopes.
+///
+/// Grant OracleAdmin, verify the role is held, revoke it, verify it is gone,
+/// and confirm the address can no longer perform the oracle-scoped action.
+#[test]
+fn test_super_admin_can_grant_and_revoke_oracle_admin() {
+    let (env, client, _contract_id) = setup();
+    let (admin, ai_agent, treasury, xlm_token) = make_addresses(&env);
+    env.mock_all_auths();
+
+    client.initialize(&admin, &ai_agent, &treasury, &xlm_token, &1_000_000i128);
+
+    let oracle_admin = Address::generate(&env);
+
+    // Not held yet.
+    assert!(!client.has_role(&oracle_admin, &1u64));
+
+    // Super-admin grants OracleAdmin.
+    client.grant_role(&admin, &oracle_admin, &1u64);
+    assert!(client.has_role(&oracle_admin, &1u64));
+
+    // OracleAdmin can configure oracle sources.
+    let mut sources = Vec::new(&env);
+    sources.push_back(Address::generate(&env));
+    client.configure_oracle_sources(&oracle_admin, &sources, &1u32);
+
+    // Super-admin revokes the role.
+    client.revoke_role(&admin, &oracle_admin, &1u64);
+    assert!(!client.has_role(&oracle_admin, &1u64));
+}
+
+/// After revocation the previously scoped address is rejected.
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_revoked_oracle_admin_cannot_configure_sources() {
+    let (env, client, _contract_id) = setup();
+    let (admin, ai_agent, treasury, xlm_token) = make_addresses(&env);
+    env.mock_all_auths();
+
+    client.initialize(&admin, &ai_agent, &treasury, &xlm_token, &1_000_000i128);
+
+    let oracle_admin = Address::generate(&env);
+    client.grant_role(&admin, &oracle_admin, &1u64);
+    client.revoke_role(&admin, &oracle_admin, &1u64);
+
+    let mut sources = Vec::new(&env);
+    sources.push_back(Address::generate(&env));
+
+    // Must panic — role was revoked.
+    client.configure_oracle_sources(&oracle_admin, &sources, &1u32);
+}
+
+/// Non-admin cannot grant roles.
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_non_admin_cannot_grant_role() {
+    let (env, client, _contract_id) = setup();
+    let (admin, ai_agent, treasury, xlm_token) = make_addresses(&env);
+    env.mock_all_auths();
+
+    client.initialize(&admin, &ai_agent, &treasury, &xlm_token, &1_000_000i128);
+
+    let stranger = Address::generate(&env);
+    let grantee = Address::generate(&env);
+    client.grant_role(&stranger, &grantee, &1u64);
+}
+
+/// Non-admin cannot revoke roles.
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_non_admin_cannot_revoke_role() {
+    let (env, client, _contract_id) = setup();
+    let (admin, ai_agent, treasury, xlm_token) = make_addresses(&env);
+    env.mock_all_auths();
+
+    client.initialize(&admin, &ai_agent, &treasury, &xlm_token, &1_000_000i128);
+
+    let grantee = Address::generate(&env);
+    client.grant_role(&admin, &grantee, &2u64);
+
+    let stranger = Address::generate(&env);
+    client.revoke_role(&stranger, &grantee, &2u64);
+}
+
+/// An unknown role discriminant is rejected on grant.
+#[test]
+#[should_panic(expected = "invalid_role")]
+fn test_grant_unknown_role_id_rejected() {
+    let (env, client, _contract_id) = setup();
+    let (admin, ai_agent, treasury, xlm_token) = make_addresses(&env);
+    env.mock_all_auths();
+
+    client.initialize(&admin, &ai_agent, &treasury, &xlm_token, &1_000_000i128);
+
+    let grantee = Address::generate(&env);
+    client.grant_role(&admin, &grantee, &99u64); // unknown discriminant
+}
+
+/// Super-admin still passes all scoped checks directly.
+#[test]
+fn test_super_admin_passes_fee_admin_scope() {
+    let (env, client, _contract_id) = setup();
+    let (admin, ai_agent, treasury, xlm_token) = make_addresses(&env);
+    env.mock_all_auths();
+
+    client.initialize(&admin, &ai_agent, &treasury, &xlm_token, &1_000_000i128);
+
+    // Super-admin can call update_creation_fee without being granted FeeAdmin.
+    client.update_creation_fee(&admin, &3_000_000i128);
+    assert_eq!(client.get_creation_fee(), 3_000_000i128);
+}
+
+/// Grant is idempotent — granting an already-held role does not error.
+#[test]
+fn test_grant_role_is_idempotent() {
+    let (env, client, _contract_id) = setup();
+    let (admin, ai_agent, treasury, xlm_token) = make_addresses(&env);
+    env.mock_all_auths();
+
+    client.initialize(&admin, &ai_agent, &treasury, &xlm_token, &1_000_000i128);
+
+    let grantee = Address::generate(&env);
+    client.grant_role(&admin, &grantee, &2u64);
+    client.grant_role(&admin, &grantee, &2u64); // second call must not panic
+    assert!(client.has_role(&grantee, &2u64));
+}
+
+/// Revoke is idempotent — revoking a role never granted does not error.
+#[test]
+fn test_revoke_role_is_idempotent() {
+    let (env, client, _contract_id) = setup();
+    let (admin, ai_agent, treasury, xlm_token) = make_addresses(&env);
+    env.mock_all_auths();
+
+    client.initialize(&admin, &ai_agent, &treasury, &xlm_token, &1_000_000i128);
+
+    let grantee = Address::generate(&env);
+    client.revoke_role(&admin, &grantee, &1u64); // never granted — must not panic
+    assert!(!client.has_role(&grantee, &1u64));
+}
