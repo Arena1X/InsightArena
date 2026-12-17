@@ -406,7 +406,7 @@ pub fn get_creation_fee(env: &Env) -> Result<i128, OracleError> {
 /// set and threshold atomically.
 ///
 /// # Errors
-/// * [`OracleError::Unauthorized`] — caller is not the admin.
+/// * [`OracleError::Unauthorized`] — caller is neither super-admin nor `OracleAdmin`.
 /// * [`OracleError::InvalidOracleConfig`] — `min_sources` is `0` or exceeds
 ///   `sources.len()`, or `sources` contains a duplicate address.
 pub fn configure_oracle_sources(
@@ -415,7 +415,8 @@ pub fn configure_oracle_sources(
     sources: Vec<Address>,
     min_sources: u32,
 ) -> Result<(), OracleError> {
-    admin::require_is_admin(env, &caller).map_err(|_| OracleError::Unauthorized)?;
+    admin::require_role(env, &caller, admin::AdminRole::OracleAdmin)
+        .map_err(|_| OracleError::Unauthorized)?;
 
     let source_count = sources.len();
     if min_sources == 0 || min_sources > source_count {
@@ -461,7 +462,8 @@ pub fn set_event_consensus_threshold(
     event_id: u64,
     threshold: u32,
 ) -> Result<(), OracleError> {
-    admin::require_is_admin(env, &caller).map_err(|_| OracleError::Unauthorized)?;
+    admin::require_role(env, &caller, admin::AdminRole::OracleAdmin)
+        .map_err(|_| OracleError::Unauthorized)?;
 
     if storage::get_event_raw(env, event_id).is_none() {
         return Err(OracleError::EventNotFound);

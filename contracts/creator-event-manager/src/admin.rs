@@ -3,7 +3,7 @@
 /// The `initialize` function is the single entry point that must be called
 /// exactly once after deployment.  It stores every piece of global config in
 /// persistent storage and sets the counters to zero.
-use soroban_sdk::{Address, BytesN, Env, Symbol, Vec};
+use soroban_sdk::{Address, BytesN, Env, Symbol, Val, Vec};
 
 use crate::storage::TTL_LEDGERS;
 use crate::storage_types::DataKey;
@@ -45,6 +45,203 @@ pub enum AdminError {
     /// `set_verifier_public_key` was called for an address that is not in
     /// the configured verifier signer set (#1705).
     NotAVerifierSigner = 12,
+    /// The role discriminant is not a known [`AdminRole`] value (#2400).
+    InvalidRole = 13,
+}
+
+// ---------------------------------------------------------------------------
+// Scoped admin roles (#2400)
+// ---------------------------------------------------------------------------
+
+/// Named roles that grant narrower-than-super-admin privileges.
+///
+/// Each variant maps to a fixed `u64` discriminant stored in
+/// `DataKey::AdminRole(address, discriminant)`:
+///
+/// | Role | Discriminant | Permitted actions |
+/// |---|---|---|
+/// | `OracleAdmin` | 1 | `configure_oracle_sources`, `set_event_consensus_threshold` |
+/// | `FeeAdmin` | 2 | `update_creation_fee` |
+///
+/// Super-admin passes every scope check regardless of whether a role entry
+/// exists for them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub enum AdminRole {
+    OracleAdmin = 1,
+    FeeAdmin = 2,
+}
+
+impl AdminRole {
+    /// Encode to the `u64` discriminant stored in `DataKey::AdminRole`.
+    pub fn to_u64(self) -> u64 {
+        self as u64
+    }
+
+    /// Decode from the stored discriminant.  Returns `None` for unknown values.
+    pub fn from_u64(v: u64) -> Option<Self> {
+        match v {
+            1 => Some(AdminRole::OracleAdmin),
+            2 => Some(AdminRole::FeeAdmin),
+            _ => None,
+        }
+    }
+}
+
+/// Build the persistent-storage key for a (address, role) pair.
+///
+/// Uses a two-element `Vec<Val>` — `[Symbol("r_{role_id}"), address]` — as
+/// the composite key. This avoids adding a new `DataKey` variant while the
+/// upstream duplicate-`OracleSubmission` error blocks `DataKey` macro
+/// expansion. `Vec<Val>` is `IntoVal<Env, Val>` and therefore valid as a
+/// persistent storage key in Soroban SDK 22.
+fn role_key(env: &Env, address: &Address, role_id: u64) -> Vec<Val> {
+    use soroban_sdk::IntoVal;
+    // Build a short, unique namespace symbol: "r_1" for OracleAdmin, "r_2" for FeeAdmin.
+    let ns = match role_id {
+        1 => Symbol::new(env, "r_1"),
+        2 => Symbol::new(env, "r_2"),
+        _ => Symbol::new(env, "r_x"),
+    };
+    let mut key: Vec<Val> = Vec::new(env);
+    key.push_back(ns.into_val(env));
+    key.push_back(address.clone().into_val(env));
+    key
+}
+
+/// Grant `role_id` to `grantee`. Only the super-admin may call this.
+///
+/// Idempotent: granting an already-held role is a no-op (no error, no event).
+///
+/// # Errors
+/// * [`AdminError::Unauthorized`] — caller is not the super-admin.
+/// * [`AdminError::InvalidAddress`] — `grantee` equals the contract address.
+/// * [`AdminError::InvalidRole`] — `role_id` is not a known [`AdminRole`] discriminant.
+///
+/// # Events
+/// Emits `(Symbol("admin"), Symbol("role_granted"))` with data
+/// `(grantee, role_id)`.
+pub fn grant_role(
+    env: &Env,
+    caller: Address,
+    grantee: Address,
+    role_id: u64,
+) -> Result<(), AdminError> {
+    require_is_admin(env, &caller)?;
+
+    if grantee == env.current_contract_address() {
+        return Err(AdminError::InvalidAddress);
+    }
+
+    // Validate the discriminant before writing anything.
+    AdminRole::from_u64(role_id).ok_or(AdminError::InvalidRole)?;
+
+    let key = role_key(env, &grantee, role_id);
+    let storage = env.storage().persistent();
+
+    // Idempotent: skip the write and event if the role is already set.
+    if storage.has(&key) {
+        return Ok(());
+    }
+
+    storage.set(&key, &true);
+    storage.extend_ttl(&key, TTL_LEDGERS, TTL_LEDGERS);
+
+    env.events().publish(
+        (
+            Symbol::new(env, "admin"),
+            Symbol::new(env, "role_granted"),
+        ),
+        (grantee, role_id),
+    );
+
+    Ok(())
+}
+
+/// Revoke `role_id` from `grantee`. Only the super-admin may call this.
+///
+/// Idempotent: revoking a role that was never granted is a no-op.
+///
+/// # Errors
+/// * [`AdminError::Unauthorized`] — caller is not the super-admin.
+/// * [`AdminError::InvalidRole`] — `role_id` is not a known [`AdminRole`] discriminant.
+///
+/// # Events
+/// Emits `(Symbol("admin"), Symbol("role_revoked"))` with data
+/// `(grantee, role_id)` only when a role entry was actually removed.
+pub fn revoke_role(
+    env: &Env,
+    caller: Address,
+    grantee: Address,
+    role_id: u64,
+) -> Result<(), AdminError> {
+    require_is_admin(env, &caller)?;
+
+    // Validate the discriminant.
+    AdminRole::from_u64(role_id).ok_or(AdminError::InvalidRole)?;
+
+    let key = role_key(env, &grantee, role_id);
+    let storage = env.storage().persistent();
+
+    if !storage.has(&key) {
+        return Ok(());
+    }
+
+    storage.remove(&key);
+
+    env.events().publish(
+        (
+            Symbol::new(env, "admin"),
+            Symbol::new(env, "role_revoked"),
+        ),
+        (grantee, role_id),
+    );
+
+    Ok(())
+}
+
+/// Return `true` if `address` currently holds `role_id`.
+///
+/// Super-admin is *not* implicitly treated as holding all roles here — this
+/// function answers only "was this role explicitly granted?". Use
+/// [`require_role`] for access-control decisions, which does apply the
+/// super-admin bypass.
+pub fn has_role(env: &Env, address: &Address, role_id: u64) -> bool {
+    env.storage()
+        .persistent()
+        .has(&role_key(env, address, role_id))
+}
+
+/// Verify that `caller` is authorised to perform an action gated on `role`.
+///
+/// Two paths satisfy the check:
+/// 1. `caller` is the super-admin (checked via [`require_is_admin`]).
+/// 2. `caller` explicitly holds `role` (checked via [`has_role`]).
+///
+/// Either path also calls `caller.require_auth()` before the storage check
+/// so the Soroban host records the auth entry.
+///
+/// # Errors
+/// * [`AdminError::Unauthorized`] — caller is neither super-admin nor role-holder.
+pub(crate) fn require_role(env: &Env, caller: &Address, role: AdminRole) -> Result<(), AdminError> {
+    caller.require_auth();
+
+    // Super-admin bypass: if the caller is the super-admin they pass any scope.
+    let is_super = env
+        .storage()
+        .persistent()
+        .get::<DataKey, Address>(&DataKey::Admin(caller.clone()))
+        .is_some();
+    if is_super {
+        return Ok(());
+    }
+
+    // Scoped role check.
+    if has_role(env, caller, role.to_u64()) {
+        return Ok(());
+    }
+
+    Err(AdminError::Unauthorized)
 }
 
 // ---------------------------------------------------------------------------
@@ -247,14 +444,16 @@ pub fn initialize(
 
 /// Update the creation fee.
 ///
+/// Callable by the super-admin or any address holding the `FeeAdmin` role.
+///
 /// # Errors
-/// * [`AdminError::Unauthorized`] — caller is not the admin.
+/// * [`AdminError::Unauthorized`] — caller is neither super-admin nor `FeeAdmin`.
 /// * [`AdminError::InvalidCreationFee`] — if `new_fee` <= 0.
 ///
 /// # Events
 /// Emits `(Symbol("admin"), Symbol("creation_fee_updated"))` with data `new_fee`.
 pub fn update_creation_fee(env: &Env, caller: Address, new_fee: i128) -> Result<(), AdminError> {
-    require_is_admin(env, &caller)?;
+    require_role(env, &caller, AdminRole::FeeAdmin)?;
 
     if new_fee <= 0 {
         return Err(AdminError::InvalidCreationFee);

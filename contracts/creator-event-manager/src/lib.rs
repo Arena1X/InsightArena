@@ -97,6 +97,51 @@ impl CreatorEventManagerContract {
         }
     }
 
+    /// Grant a scoped admin role to `grantee` (#2400).
+    ///
+    /// `role_id` maps to [`admin::AdminRole`]: 1 = OracleAdmin, 2 = FeeAdmin.
+    /// Only the super-admin may call this. Idempotent.
+    ///
+    /// # Panics
+    /// * `"unauthorized"` — caller is not the super-admin.
+    /// * `"invalid_address"` — `grantee` equals the contract address.
+    /// * `"invalid_role"` — `role_id` is not a known role discriminant.
+    pub fn grant_role(env: Env, caller: Address, grantee: Address, role_id: u64) {
+        match admin::grant_role(&env, caller, grantee, role_id) {
+            Ok(()) => {}
+            Err(AdminError::Unauthorized) => panic!("unauthorized"),
+            Err(AdminError::InvalidAddress) => panic!("invalid_address"),
+            Err(AdminError::InvalidRole) => panic!("invalid_role"),
+            Err(_) => panic!("unexpected_error"),
+        }
+    }
+
+    /// Revoke a scoped admin role from `grantee` (#2400).
+    ///
+    /// `role_id` maps to [`admin::AdminRole`]: 1 = OracleAdmin, 2 = FeeAdmin.
+    /// Only the super-admin may call this. Idempotent.
+    ///
+    /// # Panics
+    /// * `"unauthorized"` — caller is not the super-admin.
+    /// * `"invalid_role"` — `role_id` is not a known role discriminant.
+    pub fn revoke_role(env: Env, caller: Address, grantee: Address, role_id: u64) {
+        match admin::revoke_role(&env, caller, grantee, role_id) {
+            Ok(()) => {}
+            Err(AdminError::Unauthorized) => panic!("unauthorized"),
+            Err(AdminError::InvalidRole) => panic!("invalid_role"),
+            Err(_) => panic!("unexpected_error"),
+        }
+    }
+
+    /// Return `true` if `address` currently holds the role identified by
+    /// `role_id` (#2400).
+    ///
+    /// Super-admin is not implicitly treated as holding all roles here — this
+    /// queries only explicitly granted entries.
+    pub fn has_role(env: Env, address: Address, role_id: u64) -> bool {
+        admin::has_role(&env, &address, role_id)
+    }
+
     /// Update the treasury address where collected fees are sent.
     ///
     /// Only the admin may call this. `new_treasury` must not be the contract itself.
