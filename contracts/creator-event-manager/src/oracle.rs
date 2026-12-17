@@ -1,11 +1,11 @@
-use soroban_sdk::{Address, Env, Symbol, Vec};
+use soroban_sdk::{Address, Env, Map, Symbol, Vec};
 
 use crate::admin;
 use crate::leaderboard;
 use crate::storage::{self, StorageError};
 use crate::storage_types::{
     Event, Match, MatchResult, MatchResultSubmission, OracleSubmission, PendingMatchResult,
-    MIN_ORACLE_CONSENSUS_THRESHOLD,
+    DEFAULT_ORACLE_WEIGHT, MAX_ORACLE_WEIGHT, MIN_ORACLE_CONSENSUS_THRESHOLD,
 };
 
 // ---------------------------------------------------------------------------
@@ -59,8 +59,14 @@ pub enum OracleError {
     /// The event's submission deadline has passed (current time > deadline). (#2010)
     SubmissionDeadlinePassed = 17,
     /// The requested per-event consensus threshold is outside the allowed
-    /// range `MIN_ORACLE_CONSENSUS_THRESHOLD..=sources.len()`. (#2202)
+    /// range `MIN_ORACLE_CONSENSUS_THRESHOLD..=total_weight`. (#2202,
+    /// #weighted-oracle)
     InvalidConsensusThreshold = 18,
+    /// The oracle stake-weight configuration is invalid: the `sources` and
+    /// `weights` lists differ in length, a weight is `0` or exceeds
+    /// [`MAX_ORACLE_WEIGHT`], or `sources` contains a duplicate address.
+    /// (#weighted-oracle)
+    InvalidOracleWeight = 19,
 }
 
 impl From<StorageError> for OracleError {
@@ -102,6 +108,13 @@ fn emit_oracle_sources_configured(env: &Env, source_count: u32, min_sources: u32
     env.events().publish(
         (Symbol::new(env, "oracle"), Symbol::new(env, "sources_set")),
         (source_count, min_sources),
+    );
+}
+
+fn emit_oracle_weights_configured(env: &Env, source_count: u32) {
+    env.events().publish(
+        (Symbol::new(env, "oracle"), Symbol::new(env, "weights_set")),
+        source_count,
     );
 }
 
@@ -439,6 +452,91 @@ pub fn configure_oracle_sources(
 }
 
 // ---------------------------------------------------------------------------
+// Weighted match-result consensus (#weighted-oracle)
+// ---------------------------------------------------------------------------
+
+/// Configure the per-source stake-weights used by weighted match-result
+/// consensus ([`propose_match_result`]).
+///
+/// Each entry of `weights` is the weight for the source at the same index in
+/// `sources`; a source's proposal then contributes its weight (instead of a
+/// flat one vote) toward the event's consensus threshold. Sources that are
+/// never assigned a weight here contribute [`DEFAULT_ORACLE_WEIGHT`], so a
+/// deployment that configures sources but never weights keeps the original
+/// equal-weight (one-source-one-vote) behaviour.
+///
+/// Only the admin may call this. The call replaces any previously configured
+/// weight map atomically.
+///
+/// # Bounds & validation
+/// * `sources` and `weights` must have identical, non-zero lengths.
+/// * every weight must lie in `1..=MAX_ORACLE_WEIGHT` — a `0` weight (a source
+///   that could never contribute) and anything above the cap are rejected.
+/// * `sources` must not contain a duplicate address.
+///
+/// # Errors
+/// * [`OracleError::Unauthorized`] — caller is not the admin.
+/// * [`OracleError::InvalidOracleWeight`] — any bound above is violated.
+pub fn configure_oracle_weights(
+    env: &Env,
+    caller: Address,
+    sources: Vec<Address>,
+    weights: Vec<u32>,
+) -> Result<(), OracleError> {
+    admin::require_is_admin(env, &caller).map_err(|_| OracleError::Unauthorized)?;
+
+    let source_count = sources.len();
+    if source_count == 0 || source_count != weights.len() {
+        return Err(OracleError::InvalidOracleWeight);
+    }
+
+    let mut weight_map: Map<Address, u32> = Map::new(env);
+    for i in 0..source_count {
+        let source = sources.get(i).unwrap();
+        let weight = weights.get(i).unwrap();
+
+        // Bound each weight to a strictly-positive, capped range.
+        if weight == 0 || weight > MAX_ORACLE_WEIGHT {
+            return Err(OracleError::InvalidOracleWeight);
+        }
+        // Reject duplicate sources — a repeated address would otherwise
+        // silently overwrite its own earlier weight.
+        if weight_map.contains_key(source.clone()) {
+            return Err(OracleError::InvalidOracleWeight);
+        }
+        weight_map.set(source, weight);
+    }
+
+    storage::set_oracle_weights(env, &weight_map);
+    emit_oracle_weights_configured(env, source_count);
+
+    Ok(())
+}
+
+/// Resolve the stake-weight of a single oracle `source` from a loaded weight
+/// map, falling back to [`DEFAULT_ORACLE_WEIGHT`] when the source has no
+/// explicitly configured weight.
+fn weight_of(weights: &Map<Address, u32>, source: &Address) -> u32 {
+    weights
+        .get(source.clone())
+        .unwrap_or(DEFAULT_ORACLE_WEIGHT)
+}
+
+/// Sum of the stake-weights of every configured oracle source — the maximum
+/// achievable weighted agreement, and therefore the upper bound for a per-event
+/// consensus threshold. Equals the source count when no weights are configured
+/// (each source then contributes [`DEFAULT_ORACLE_WEIGHT`]).
+pub fn total_oracle_weight(env: &Env) -> u32 {
+    let sources = storage::get_oracle_sources(env);
+    let weights = storage::get_oracle_weights(env);
+    let mut total: u32 = 0;
+    for source in sources.iter() {
+        total = total.saturating_add(weight_of(&weights, &source));
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
 // Per-event consensus threshold (#2202)
 // ---------------------------------------------------------------------------
 
@@ -467,8 +565,11 @@ pub fn set_event_consensus_threshold(
         return Err(OracleError::EventNotFound);
     }
 
-    let source_count = storage::get_oracle_sources(env).len();
-    if threshold < MIN_ORACLE_CONSENSUS_THRESHOLD || threshold > source_count {
+    // The threshold is expressed in weighted-agreement units, so it may range
+    // up to the total configured stake-weight (which equals the source count
+    // when no per-source weights are configured).
+    let max_threshold = total_oracle_weight(env);
+    if threshold < MIN_ORACLE_CONSENSUS_THRESHOLD || threshold > max_threshold {
         return Err(OracleError::InvalidConsensusThreshold);
     }
 
@@ -578,17 +679,21 @@ pub fn propose_match_result(
 
     emit_match_result_proposed(env, match_id, &source, home_score, away_score);
 
-    // Count distinct sources that agree with this submission's scoreline.
-    let mut agreement_count: u32 = 0;
+    // Sum the stake-weights of the distinct sources that agree with this
+    // submission's scoreline. Each source contributes its configured weight
+    // (or `DEFAULT_ORACLE_WEIGHT` when unweighted), so a high-stake oracle
+    // moves consensus further than a low-stake one.
+    let weights = storage::get_oracle_weights(env);
+    let mut agreement_weight: u32 = 0;
     let proposals = storage::get_match_result_proposals(env, match_id);
     for proposal in proposals.iter() {
         if proposal.home_score == home_score && proposal.away_score == away_score {
-            agreement_count += 1;
+            agreement_weight = agreement_weight.saturating_add(weight_of(&weights, &proposal.source));
         }
     }
 
     let threshold = get_event_consensus_threshold(env, match_record.event_id);
-    if threshold == 0 || agreement_count < threshold {
+    if threshold == 0 || agreement_weight < threshold {
         return Ok(false);
     }
 

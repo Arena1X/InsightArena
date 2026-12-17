@@ -13,7 +13,7 @@
 ///
 /// Counter helpers return the *new* value after incrementing so callers can use
 /// the returned ID immediately.
-use soroban_sdk::{Address, Env, Symbol, Vec};
+use soroban_sdk::{Address, Env, Map, Symbol, Vec};
 
 use crate::storage_types::{
     CreatorVestingSchedule, DataKey, Event, FinalizationBond, InviteCodeData, Match,
@@ -671,6 +671,33 @@ pub fn get_oracle_min_sources(env: &Env) -> u32 {
 pub fn set_oracle_min_sources(env: &Env, min_sources: u32) {
     let key = DataKey::OracleMinSources;
     env.storage().persistent().set(&key, &min_sources);
+    extend_on_write(env, &key);
+}
+
+/// Return the configured per-source oracle stake-weights, or an empty `Map`
+/// when `oracle::configure_oracle_weights` has never been called (every source
+/// then contributes [`crate::storage_types::DEFAULT_ORACLE_WEIGHT`]).
+pub fn get_oracle_weights(env: &Env) -> Map<Address, u32> {
+    let key = DataKey::OracleWeights;
+    match env
+        .storage()
+        .persistent()
+        .get::<DataKey, Map<Address, u32>>(&key)
+    {
+        Some(weights) => {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_THRESHOLD, TTL_BUMP);
+            weights
+        }
+        None => Map::new(env),
+    }
+}
+
+/// Write the configured per-source oracle stake-weights and set its TTL.
+pub fn set_oracle_weights(env: &Env, weights: &Map<Address, u32>) {
+    let key = DataKey::OracleWeights;
+    env.storage().persistent().set(&key, weights);
     extend_on_write(env, &key);
 }
 
