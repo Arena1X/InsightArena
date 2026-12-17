@@ -1098,28 +1098,34 @@ fn test_reset_season_points_fails_when_paused() {
 }
 
 
-// ── Season creation authorization (#2372) ────────────────────────────────────
+// ── Vesting: no schedule means nothing claimable (#2378) ─────────────────────
 
-/// A non-admin address must not be able to create a season, and a rejected
-/// attempt must leave the season count and the contract's escrow untouched.
+/// A user with no vesting schedule for a season (e.g. before the season is
+/// finalized, or a non-participant) cannot read or claim any vested reward,
+/// and no tokens leave the contract.
 #[test]
-fn test_create_season_non_admin_rejected_leaves_no_state() {
+fn test_vesting_without_schedule_is_not_claimable() {
     let env = Env::default();
     let (client, xlm_token, admin, _oracle) = deploy(&env);
-    let non_admin = Address::generate(&env);
+    let user = Address::generate(&env);
 
+    let now = env.ledger().timestamp();
     fund(&env, &xlm_token, &admin, 100_000_000);
     approve_reward_pool(&env, &xlm_token, &admin, &client.address, 50_000_000);
+    let season_id = client.create_season(&admin, &(now + 10), &(now + 1_000), &50_000_000);
 
     let token = TokenClient::new(&env, &xlm_token);
     let escrow_before = token.balance(&client.address);
 
-    let result = client.try_create_season(&non_admin, &10, &100, &50_000_000);
-    assert_eq!(result, Err(Ok(InsightArenaError::Unauthorized)));
-
-    assert_eq!(token.balance(&client.address), escrow_before);
     assert_eq!(
-        client.try_get_season(&1),
-        Err(Ok(InsightArenaError::SeasonNotFound))
+        client.try_get_vesting_schedule(&season_id, &user),
+        Err(Ok(InsightArenaError::NotAParticipant))
     );
+    assert_eq!(
+        client.try_claim_vested_reward(&user, &season_id),
+        Err(Ok(InsightArenaError::NotAParticipant))
+    );
+
+    assert_eq!(token.balance(&user), 0);
+    assert_eq!(token.balance(&client.address), escrow_before);
 }

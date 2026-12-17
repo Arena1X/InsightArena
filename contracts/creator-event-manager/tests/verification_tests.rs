@@ -971,3 +971,55 @@ fn test_match_verification_rejects_event_domain_signature() {
     let event_domain_sig = sign_verification(&env, &signer1, match_id, &data);
     client.submit_match_verification(&match_id, &signer1.address, &data, &event_domain_sig);
 }
+
+// ===========================================================================
+// #2399 — Per-event verification badge
+// ===========================================================================
+
+/// An authorized verifier signer can set the badge on a valid event and the
+/// badge is then readable via the view.
+#[test]
+fn test_set_event_badge_authorized_verifier_can_set_and_read() {
+    let (env, client, _contract_id, admin, event_id) = setup_with_event();
+
+    // Badge is false before it is ever set.
+    assert!(!client.get_event_badge(&event_id));
+
+    // Configure a verifier signer set.
+    let signer = generate_verifier_key(&env);
+    let mut signers = Vec::new(&env);
+    signers.push_back(signer.address.clone());
+    client.set_verifier_config(&admin, &signers, &1u32);
+
+    // The verifier signer sets the badge.
+    client.set_event_badge(&signer.address, &event_id, &true);
+
+    assert!(client.get_event_badge(&event_id));
+}
+
+/// An address that is neither the admin nor a configured verifier signer
+/// cannot set the badge.
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_set_event_badge_unauthorized_caller_is_rejected() {
+    let (env, client, _contract_id, admin, event_id) = setup_with_event();
+
+    let signer = generate_verifier_key(&env);
+    let mut signers = Vec::new(&env);
+    signers.push_back(signer.address.clone());
+    client.set_verifier_config(&admin, &signers, &1u32);
+
+    // A completely unrelated address tries to set the badge.
+    let stranger = Address::generate(&env);
+    client.set_event_badge(&stranger, &event_id, &true);
+}
+
+/// The badge is readable without authentication, and returns `false` when
+/// never set.
+#[test]
+fn test_get_event_badge_view_requires_no_auth_and_defaults_false() {
+    let (env, client, _contract_id, _admin, event_id) = setup_with_event();
+    let _ = &env;
+    // No badge has been set — must return false without panicking.
+    assert!(!client.get_event_badge(&event_id));
+}

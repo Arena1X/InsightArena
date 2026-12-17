@@ -25,7 +25,7 @@ use storage_types::{
     MatchResultSubmission, OracleSubmission, ParticipantScore, Prediction, StandingEntry,
 };
 use verification::VerificationError;
-use views::{EventStatistics, PlatformStatistics};
+use views::{EventStatistics, MatchPredictionsPage, PlatformStatistics};
 
 // ---------------------------------------------------------------------------
 // Contract entry point
@@ -95,6 +95,51 @@ impl CreatorEventManagerContract {
             Err(AdminError::InvalidCreationFee) => panic!("invalid_creation_fee"),
             Err(_) => panic!("unexpected_error"),
         }
+    }
+
+    /// Grant a scoped admin role to `grantee` (#2400).
+    ///
+    /// `role_id` maps to [`admin::AdminRole`]: 1 = OracleAdmin, 2 = FeeAdmin.
+    /// Only the super-admin may call this. Idempotent.
+    ///
+    /// # Panics
+    /// * `"unauthorized"` — caller is not the super-admin.
+    /// * `"invalid_address"` — `grantee` equals the contract address.
+    /// * `"invalid_role"` — `role_id` is not a known role discriminant.
+    pub fn grant_role(env: Env, caller: Address, grantee: Address, role_id: u64) {
+        match admin::grant_role(&env, caller, grantee, role_id) {
+            Ok(()) => {}
+            Err(AdminError::Unauthorized) => panic!("unauthorized"),
+            Err(AdminError::InvalidAddress) => panic!("invalid_address"),
+            Err(AdminError::InvalidRole) => panic!("invalid_role"),
+            Err(_) => panic!("unexpected_error"),
+        }
+    }
+
+    /// Revoke a scoped admin role from `grantee` (#2400).
+    ///
+    /// `role_id` maps to [`admin::AdminRole`]: 1 = OracleAdmin, 2 = FeeAdmin.
+    /// Only the super-admin may call this. Idempotent.
+    ///
+    /// # Panics
+    /// * `"unauthorized"` — caller is not the super-admin.
+    /// * `"invalid_role"` — `role_id` is not a known role discriminant.
+    pub fn revoke_role(env: Env, caller: Address, grantee: Address, role_id: u64) {
+        match admin::revoke_role(&env, caller, grantee, role_id) {
+            Ok(()) => {}
+            Err(AdminError::Unauthorized) => panic!("unauthorized"),
+            Err(AdminError::InvalidRole) => panic!("invalid_role"),
+            Err(_) => panic!("unexpected_error"),
+        }
+    }
+
+    /// Return `true` if `address` currently holds the role identified by
+    /// `role_id` (#2400).
+    ///
+    /// Super-admin is not implicitly treated as holding all roles here — this
+    /// queries only explicitly granted entries.
+    pub fn has_role(env: Env, address: Address, role_id: u64) -> bool {
+        admin::has_role(&env, &address, role_id)
     }
 
     /// Update the treasury address where collected fees are sent.
@@ -470,6 +515,32 @@ impl CreatorEventManagerContract {
     /// verification for a match's pending result so far (#1515).
     pub fn get_match_verification_count(env: Env, match_id: u64) -> u32 {
         verification::get_match_verification_count(&env, match_id)
+    }
+
+    /// Set the verification badge on an event (#2399).
+    ///
+    /// `verifier` must be either the contract admin or one of the addresses
+    /// in the configured verifier signer set (see `set_verifier_config`).
+    /// Pass `true` to stamp the event as verified, `false` to clear the badge.
+    ///
+    /// # Panics
+    /// * `"unauthorized"` — caller is neither the admin nor a configured verifier signer.
+    /// * `"event_not_found"` — no event exists with the given ID.
+    pub fn set_event_badge(env: Env, verifier: Address, event_id: u64, badge: bool) {
+        match verification::set_event_badge(&env, verifier, event_id, badge) {
+            Ok(()) => {}
+            Err(VerificationError::Unauthorized) => panic!("unauthorized"),
+            Err(VerificationError::EventNotFound) => panic!("event_not_found"),
+            Err(_) => panic!("unexpected_error"),
+        }
+    }
+
+    /// Return the verification badge for an event (#2399).
+    ///
+    /// Public view — no authentication required. Returns `false` for any
+    /// event whose badge has never been set.
+    pub fn get_event_badge(env: Env, event_id: u64) -> bool {
+        verification::get_event_badge(&env, event_id)
     }
 
     // =========================================================================
@@ -1190,6 +1261,22 @@ impl CreatorEventManagerContract {
     /// distribution.
     pub fn get_match_predictions(env: Env, match_id: u64) -> Vec<Prediction> {
         prediction::get_match_predictions(&env, match_id)
+    }
+
+    /// Return a bounded page of predictions for a match (#2402).
+    ///
+    /// `offset` is the 0-based index of the first prediction to return.
+    /// `limit` is the maximum number to return and is silently capped at 100;
+    /// passing 0 returns at most 1 item. The returned [`MatchPredictionsPage`]
+    /// includes `has_more` / `next_offset` so the caller can iterate through
+    /// all predictions without loading them all at once.
+    pub fn get_match_predictions_page(
+        env: Env,
+        match_id: u64,
+        offset: u32,
+        limit: u32,
+    ) -> MatchPredictionsPage {
+        views::get_match_predictions_page(&env, match_id, offset, limit)
     }
 
     // =========================================================================

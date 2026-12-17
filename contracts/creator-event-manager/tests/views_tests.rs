@@ -1017,6 +1017,149 @@ fn test_get_event_prize_pool_post_finalize_is_readable() {
     assert_eq!(pool, prize_pool);
 }
 
+// =============================================================================
+// Paginated match-predictions view tests (#2402)
+// =============================================================================
+
+/// Helper: create a minimal event and return (event_id, match_id).
+fn setup_event_with_match(
+    env: &Env,
+    client: &CreatorEventManagerContractClient,
+    contract_id: &Address,
+    xlm_token: &Address,
+) -> (u64, u64) {
+    let creator = Address::generate(env);
+    fund(env, xlm_token, &creator, FEE);
+
+    let start_time = get_future_time(env, 3600);
+    let end_time = get_future_time(env, 7200);
+    let (event_id, _invite_code) = client.create_event(
+        &creator,
+        &title(env),
+        &desc(env),
+        &100u32,
+        &start_time,
+        &end_time,
+        &0i128,
+        &Vec::new(env),
+        &0i128,
+    );
+
+    let match_id = env.as_contract(contract_id, || add_match(env, event_id, false));
+    (event_id, match_id)
+}
+
+/// A page returns at most the requested (bounded) size.
+///
+/// Seed 5 predictions, request a page of 3 starting at offset 0.
+/// Expect exactly 3 items back and `has_more = true`.
+#[test]
+fn test_match_predictions_page_respects_limit() {
+    let (env, client, contract_id, xlm_token) = setup();
+    let (event_id, match_id) = setup_event_with_match(&env, &client, &contract_id, &xlm_token);
+
+    // Add 5 predictors.
+    let predictors: std::vec::Vec<Address> = (0..5).map(|_| Address::generate(&env)).collect();
+    env.as_contract(&contract_id, || {
+        for predictor in &predictors {
+            storage::add_event_participant(&env, event_id, predictor);
+            add_prediction(&env, event_id, match_id, predictor);
+        }
+    });
+
+    let page = client.get_match_predictions_page(&match_id, &0u32, &3u32);
+
+    assert_eq!(page.predictions.len(), 3, "page should contain exactly 3 items");
+    assert_eq!(page.total, 5, "total should reflect all 5 stored predictions");
+    assert!(page.has_more, "has_more should be true when items remain");
+    assert_eq!(page.next_offset, 3, "next_offset should point past the returned slice");
+}
+
+/// The next indicator reflects remaining items.
+///
+/// Seed 5 predictions. Walk through pages of size 2 and verify that
+/// `has_more` becomes `false` only on the last page.
+#[test]
+fn test_match_predictions_page_next_indicator_reflects_remaining() {
+    let (env, client, contract_id, xlm_token) = setup();
+    let (event_id, match_id) = setup_event_with_match(&env, &client, &contract_id, &xlm_token);
+
+    // 5 predictions → pages of 2: [0,1], [2,3], [4] (last).
+    let predictors: std::vec::Vec<Address> = (0..5).map(|_| Address::generate(&env)).collect();
+    env.as_contract(&contract_id, || {
+        for predictor in &predictors {
+            storage::add_event_participant(&env, event_id, predictor);
+            add_prediction(&env, event_id, match_id, predictor);
+        }
+    });
+
+    // Page 1: items 0-1, more remaining.
+    let page1 = client.get_match_predictions_page(&match_id, &0u32, &2u32);
+    assert_eq!(page1.predictions.len(), 2);
+    assert!(page1.has_more);
+    assert_eq!(page1.next_offset, 2);
+
+    // Page 2: items 2-3, more remaining.
+    let page2 = client.get_match_predictions_page(&match_id, &page1.next_offset, &2u32);
+    assert_eq!(page2.predictions.len(), 2);
+    assert!(page2.has_more);
+    assert_eq!(page2.next_offset, 4);
+
+    // Page 3: item 4, no more.
+    let page3 = client.get_match_predictions_page(&match_id, &page2.next_offset, &2u32);
+    assert_eq!(page3.predictions.len(), 1);
+    assert!(!page3.has_more, "has_more must be false on the last page");
+    assert_eq!(page3.total, 5, "total is consistent across pages");
+}
+
+/// An oversized page-size request is silently capped at MAX_PAGE_SIZE (100).
+///
+/// Seed 3 predictions and request limit=9999. The response must contain only
+/// the 3 predictions actually available (≤ cap) and report `has_more = false`.
+#[test]
+fn test_match_predictions_page_oversized_limit_is_capped() {
+    let (env, client, contract_id, xlm_token) = setup();
+    let (event_id, match_id) = setup_event_with_match(&env, &client, &contract_id, &xlm_token);
+
+    // 3 predictions — well below the cap.
+    let predictors: std::vec::Vec<Address> = (0..3).map(|_| Address::generate(&env)).collect();
+    env.as_contract(&contract_id, || {
+        for predictor in &predictors {
+            storage::add_event_participant(&env, event_id, predictor);
+            add_prediction(&env, event_id, match_id, predictor);
+        }
+    });
+
+    // Request a limit far above MAX_PAGE_SIZE.
+    let page = client.get_match_predictions_page(&match_id, &0u32, &9999u32);
+
+    // The result must not exceed the total stored (3 < 100 cap), and must not panic.
+    assert_eq!(page.predictions.len(), 3, "all 3 predictions should be returned");
+    assert_eq!(page.total, 3);
+    assert!(!page.has_more, "no more items after the only page");
+
+    // Explicitly verify the cap: request exactly MAX_PAGE_SIZE + 1 items and
+    // confirm the returned slice is bounded.
+    let predictors2: std::vec::Vec<Address> =
+        (0..110).map(|_| Address::generate(&env)).collect();
+    let (event_id2, match_id2) =
+        setup_event_with_match(&env, &client, &contract_id, &xlm_token);
+    env.as_contract(&contract_id, || {
+        for predictor in &predictors2 {
+            storage::add_event_participant(&env, event_id2, predictor);
+            add_prediction(&env, event_id2, match_id2, predictor);
+        }
+    });
+
+    let capped_page = client.get_match_predictions_page(&match_id2, &0u32, &9999u32);
+    assert!(
+        capped_page.predictions.len() <= 100,
+        "page size must not exceed MAX_PAGE_SIZE (100)"
+    );
+    assert_eq!(capped_page.total, 110);
+    assert!(capped_page.has_more, "110 items with a cap of 100 must have more");
+}
+
 /// Not-found test: calling get_event_prize_pool with a non-existent event_id
 /// panics with "event_not_found".
 #[test]
