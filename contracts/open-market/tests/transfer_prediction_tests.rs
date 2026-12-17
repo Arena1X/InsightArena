@@ -15,7 +15,7 @@
 use insightarena_contract::market::CreateMarketParams;
 use insightarena_contract::{InsightArenaContract, InsightArenaContractClient, InsightArenaError};
 use soroban_sdk::testutils::{Address as _, Ledger as _};
-use soroban_sdk::token::StellarAssetClient;
+use soroban_sdk::token::{Client as TokenClient, StellarAssetClient};
 use soroban_sdk::{symbol_short, vec, Address, Env, String, Symbol, BytesN};
 
 // ── Test helpers ──────────────────────────────────────────────────────────
@@ -567,4 +567,59 @@ fn indexes_stay_accurate_across_a_chain_of_transfers() {
     let market = client.get_market(&market_id);
     assert_eq!(market.total_pool, stake);
     assert_eq!(market.participant_count, 2);
+}
+
+// ── Issue #2383: transfer accounting is conserved ────────────────────────
+
+/// Pins down the current accounting of `transfer_prediction`: it only moves
+/// stake between two positions. No tokens move, the treasury and insurance
+/// pool are unchanged, `market.total_pool` is unchanged, and the
+/// transferred shares move exactly from the sender's `UserProfile.total_staked`
+/// to the recipient's, so the sum across both profiles is conserved.
+#[test]
+fn transfer_conserves_tokens_treasury_and_user_stake_totals() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, xlm_token, _, _) = deploy(&env);
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+    let stake = 30_000_000_i128;
+    let shares = 12_000_000_i128;
+
+    let market_id = client.create_market(&Address::generate(&env), &default_params(&env));
+    fund(&env, &xlm_token, &from, stake);
+    client.submit_prediction(&from, &market_id, &symbol_short!("yes"), &stake);
+
+    let token = TokenClient::new(&env, &xlm_token);
+    let from_tokens_before = token.balance(&from);
+    let to_tokens_before = token.balance(&to);
+    let contract_tokens_before = token.balance(&client.address);
+    let treasury_before = client.get_treasury_balance();
+    let insurance_before = client.get_insurance_pool_balance();
+    let pool_before = client.get_market(&market_id).total_pool;
+    let from_staked_before = client.get_user_stats(&from).total_staked;
+
+    client.transfer_prediction(&market_id, &from, &to, &shares);
+
+    // No token movement and no fee taken anywhere.
+    assert_eq!(token.balance(&from), from_tokens_before);
+    assert_eq!(token.balance(&to), to_tokens_before);
+    assert_eq!(token.balance(&client.address), contract_tokens_before);
+    assert_eq!(client.get_treasury_balance(), treasury_before);
+    assert_eq!(client.get_insurance_pool_balance(), insurance_before);
+    assert_eq!(client.get_market(&market_id).total_pool, pool_before);
+
+    // Positions sum to the original stake.
+    let from_position = client.get_prediction(&market_id, &from).stake_amount;
+    let to_position = client.get_prediction(&market_id, &to).stake_amount;
+    assert_eq!(from_position, stake - shares);
+    assert_eq!(to_position, shares);
+    assert_eq!(from_position + to_position, stake);
+
+    // Profile stake totals move by exactly `shares`.
+    let from_staked_after = client.get_user_stats(&from).total_staked;
+    let to_staked_after = client.get_user_stats(&to).total_staked;
+    assert_eq!(from_staked_after, from_staked_before - shares);
+    assert_eq!(to_staked_after, shares);
+    assert_eq!(from_staked_after + to_staked_after, from_staked_before);
 }

@@ -5,6 +5,9 @@ use soroban_sdk::{token::Client as TokenClient, Address, Env};
 pub enum TokenError {
     InsufficientBalance,
     TransferFailed,
+    /// The contract's allowance granted by `from` is below the requested
+    /// transfer amount. The transfer is rejected before any state changes.
+    InsufficientAllowance,
     #[allow(dead_code)]
     UnauthorizedTransfer,
     #[allow(dead_code)]
@@ -41,6 +44,15 @@ impl TokenHelper {
         }
 
         let client = Self::new_client(env, token_address);
+        let spender = env.current_contract_address();
+
+        // Check allowance before balance: an insufficient allowance means the
+        // transfer would panic inside the token contract, so we surface a
+        // specific error here before any state is touched.
+        let allowance = client.allowance(from, &spender);
+        if allowance < amount {
+            return Err(TokenError::InsufficientAllowance);
+        }
 
         // Check if the sender has sufficient balance
         let balance = client.balance(from);
@@ -51,7 +63,7 @@ impl TokenHelper {
         // Attempt the transfer
         // Note: This will panic if authorization is not properly set up
         // The calling contract must ensure proper authorization
-        client.transfer_from(&env.current_contract_address(), from, to, &amount);
+        client.transfer_from(&spender, from, to, &amount);
 
         Ok(())
     }

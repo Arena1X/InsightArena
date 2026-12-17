@@ -1475,3 +1475,62 @@ fn test_dispute_lifecycle_emits_events() {
         "dispute resolution must emit (dsp, reslvd)"
     );
 }
+
+// ── Issue #2381: slashed bond follows the configured destination split ───────
+
+/// A rejected dispute's bond is routed by `slash_funds` using the *current*
+/// `Config::insurance_pool_share_bps`, not a hardcoded 10%. With the share
+/// changed to 25%, the insurance pool must receive exactly 25% of the bond
+/// and the treasury the remainder. The tokens themselves stay in the
+/// contract (slashing is an internal re-labelling, not an outbound transfer).
+#[test]
+fn test_resolve_dispute_reject_routes_slash_by_configured_insurance_share() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, oracle, xlm_token) = deploy(&env);
+    let creator = Address::generate(&env);
+    let disputer = Address::generate(&env);
+
+    let custom_share_bps = 2_500_u32; // 25% instead of the 10% default
+    client.set_insurance_pool_share_bps(&admin, &custom_share_bps);
+    assert_eq!(
+        client.get_config().insurance_pool_share_bps,
+        custom_share_bps
+    );
+
+    let id = client.create_market(&creator, &market_params(&env));
+    env.ledger().set_timestamp(env.ledger().timestamp() + 20);
+    client.resolve_market(&oracle, &id, &symbol_short!("yes"));
+
+    let bond = 10_000_000_i128;
+    StellarAssetClient::new(&env, &xlm_token).mint(&disputer, &bond);
+    TokenClient::new(&env, &xlm_token).approve(&disputer, &client.address, &bond, &9999);
+    client.raise_dispute(&disputer, &id, &bond);
+
+    let token = TokenClient::new(&env, &xlm_token);
+    let treasury_before = client.get_treasury_balance();
+    let insurance_before = client.get_insurance_pool_balance();
+    let disputer_before = token.balance(&disputer);
+    let contract_before = token.balance(&client.address);
+
+    client.resolve_dispute(&admin, &id, &false);
+
+    let insurance_share = bond * custom_share_bps as i128 / 10_000;
+    let treasury_share = bond - insurance_share;
+    assert_eq!(insurance_share, 2_500_000);
+
+    assert_eq!(
+        client.get_insurance_pool_balance(),
+        insurance_before + insurance_share,
+        "insurance pool must receive the configured share of the slashed bond"
+    );
+    assert_eq!(
+        client.get_treasury_balance(),
+        treasury_before + treasury_share,
+        "treasury must receive the remainder of the slashed bond"
+    );
+
+    // The losing disputer gets nothing back and no tokens leave the contract.
+    assert_eq!(token.balance(&disputer), disputer_before);
+    assert_eq!(token.balance(&client.address), contract_before);
+}

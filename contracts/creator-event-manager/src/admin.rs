@@ -3,7 +3,7 @@
 /// The `initialize` function is the single entry point that must be called
 /// exactly once after deployment.  It stores every piece of global config in
 /// persistent storage and sets the counters to zero.
-use soroban_sdk::{Address, BytesN, Env, Symbol, Vec};
+use soroban_sdk::{Address, BytesN, Env, Symbol, Val, Vec};
 
 use crate::storage::TTL_LEDGERS;
 use crate::storage_types::DataKey;
@@ -316,14 +316,16 @@ pub fn initialize(
 
 /// Update the creation fee.
 ///
+/// Callable by the super-admin or any address holding the `FeeAdmin` role.
+///
 /// # Errors
-/// * [`AdminError::Unauthorized`] — caller is not the admin.
+/// * [`AdminError::Unauthorized`] — caller is neither super-admin nor `FeeAdmin`.
 /// * [`AdminError::InvalidCreationFee`] — if `new_fee` <= 0.
 ///
 /// # Events
 /// Emits `(Symbol("admin"), Symbol("creation_fee_updated"))` with data `new_fee`.
 pub fn update_creation_fee(env: &Env, caller: Address, new_fee: i128) -> Result<(), AdminError> {
-    require_is_admin(env, &caller)?;
+    require_role(env, &caller, AdminRole::FeeAdmin)?;
 
     if new_fee <= 0 {
         return Err(AdminError::InvalidCreationFee);

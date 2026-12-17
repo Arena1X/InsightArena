@@ -6,8 +6,11 @@
 
 use crate::event::{self, EventError};
 use crate::storage;
-use crate::storage_types::DataKey;
+use crate::storage_types::{DataKey, Prediction};
 use soroban_sdk::{contracttype, Address, Env, Vec};
+
+/// Maximum predictions returned in a single page.
+pub const MAX_PAGE_SIZE: u32 = 100;
 
 /// Aggregate statistics for one creator event.
 ///
@@ -295,4 +298,100 @@ pub fn get_event_count(env: &Env) -> u64 {
 pub fn is_event_finalized(env: &Env, event_id: u64) -> Result<bool, EventError> {
     let event = event::get_event(env, event_id)?;
     Ok(event.is_finalized)
+}
+
+// =============================================================================
+// Paginated match-predictions view (#2402)
+// =============================================================================
+
+/// A single page of predictions for one match, with a continuation indicator.
+///
+/// Returned by `get_match_predictions_page`. The caller supplies `offset` and
+/// `limit`; the view returns at most `min(limit, MAX_PAGE_SIZE)` items and sets
+/// `has_more` to `true` when further items remain beyond the current window.
+///
+/// Fields:
+/// * `predictions` — the slice of predictions for this page.
+/// * `total`       — total number of predictions stored for the match (before
+///                   any paging). Lets callers compute page counts without a
+///                   second round-trip.
+/// * `has_more`    — `true` when at least one prediction follows this page.
+/// * `next_offset` — the `offset` to pass for the immediately next page. Only
+///                   meaningful when `has_more` is `true`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MatchPredictionsPage {
+    pub predictions: Vec<Prediction>,
+    pub total: u32,
+    pub has_more: bool,
+    pub next_offset: u32,
+}
+
+/// Return a bounded page of predictions for `match_id`.
+///
+/// * `offset` — 0-based index of the first prediction to include.
+/// * `limit`  — maximum number of predictions to return; silently capped at
+///   [`MAX_PAGE_SIZE`] (100) so a single call cannot exceed resource limits on
+///   popular matches.
+///
+/// The function does **not** require the parent match to exist — an unknown
+/// `match_id` simply returns an empty page with `has_more = false` and
+/// `total = 0`, consistent with how other read-only views behave for missing
+/// secondary indices.
+///
+/// # Capping behaviour
+/// If `limit == 0` it is treated as 1 (never return nothing by mistake).
+/// If `limit > MAX_PAGE_SIZE` it is silently clamped to `MAX_PAGE_SIZE`.
+pub fn get_match_predictions_page(
+    env: &Env,
+    match_id: u64,
+    offset: u32,
+    limit: u32,
+) -> MatchPredictionsPage {
+    // Clamp limit: treat 0 as 1, cap at MAX_PAGE_SIZE.
+    let effective_limit = if limit == 0 {
+        1
+    } else if limit > MAX_PAGE_SIZE {
+        MAX_PAGE_SIZE
+    } else {
+        limit
+    };
+
+    let prediction_ids = storage::get_match_predictions(env, match_id);
+    let total = prediction_ids.len();
+
+    let mut predictions = Vec::new(env);
+
+    // Nothing to return when offset is at or past the end.
+    if offset < total {
+        let end = {
+            let remaining = total - offset;
+            let take = if remaining < effective_limit {
+                remaining
+            } else {
+                effective_limit
+            };
+            offset + take
+        };
+
+        let mut i = offset;
+        while i < end {
+            let prediction_id = prediction_ids.get(i).unwrap();
+            if let Ok(pred) = storage::get_prediction(env, prediction_id) {
+                predictions.push_back(pred);
+            }
+            i += 1;
+        }
+    }
+
+    let fetched = predictions.len();
+    let next_offset = offset.saturating_add(fetched);
+    let has_more = next_offset < total;
+
+    MatchPredictionsPage {
+        predictions,
+        total,
+        has_more,
+        next_offset,
+    }
 }
