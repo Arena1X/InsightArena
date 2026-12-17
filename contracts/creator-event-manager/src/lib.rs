@@ -25,7 +25,7 @@ use storage_types::{
     MatchResultSubmission, OracleSubmission, ParticipantScore, Prediction, StandingEntry,
 };
 use verification::VerificationError;
-use views::{EventStatistics, PlatformStatistics};
+use views::{EventStatistics, MatchPredictionsPage, PlatformStatistics};
 
 // ---------------------------------------------------------------------------
 // Contract entry point
@@ -1190,6 +1190,22 @@ impl CreatorEventManagerContract {
     /// distribution.
     pub fn get_match_predictions(env: Env, match_id: u64) -> Vec<Prediction> {
         prediction::get_match_predictions(&env, match_id)
+    }
+
+    /// Return a bounded page of predictions for a match (#2402).
+    ///
+    /// `offset` is the 0-based index of the first prediction to return.
+    /// `limit` is the maximum number to return and is silently capped at 100;
+    /// passing 0 returns at most 1 item. The returned [`MatchPredictionsPage`]
+    /// includes `has_more` / `next_offset` so the caller can iterate through
+    /// all predictions without loading them all at once.
+    pub fn get_match_predictions_page(
+        env: Env,
+        match_id: u64,
+        offset: u32,
+        limit: u32,
+    ) -> MatchPredictionsPage {
+        views::get_match_predictions_page(&env, match_id, offset, limit)
     }
 
     // =========================================================================
