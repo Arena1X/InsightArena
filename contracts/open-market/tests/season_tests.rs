@@ -1097,3 +1097,29 @@ fn test_reset_season_points_fails_when_paused() {
     assert_eq!(result, Err(Ok(InsightArenaError::Paused)));
 }
 
+
+// ── Season creation authorization (#2372) ────────────────────────────────────
+
+/// A non-admin address must not be able to create a season, and a rejected
+/// attempt must leave the season count and the contract's escrow untouched.
+#[test]
+fn test_create_season_non_admin_rejected_leaves_no_state() {
+    let env = Env::default();
+    let (client, xlm_token, admin, _oracle) = deploy(&env);
+    let non_admin = Address::generate(&env);
+
+    fund(&env, &xlm_token, &admin, 100_000_000);
+    approve_reward_pool(&env, &xlm_token, &admin, &client.address, 50_000_000);
+
+    let token = TokenClient::new(&env, &xlm_token);
+    let escrow_before = token.balance(&client.address);
+
+    let result = client.try_create_season(&non_admin, &10, &100, &50_000_000);
+    assert_eq!(result, Err(Ok(InsightArenaError::Unauthorized)));
+
+    assert_eq!(token.balance(&client.address), escrow_before);
+    assert_eq!(
+        client.try_get_season(&1),
+        Err(Ok(InsightArenaError::SeasonNotFound))
+    );
+}
