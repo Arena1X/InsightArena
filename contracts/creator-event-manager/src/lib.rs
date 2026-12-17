@@ -801,6 +801,32 @@ impl CreatorEventManagerContract {
         admin::get_prediction_lock_lead_seconds(&env)
     }
 
+    /// Configure the prediction edit grace window (seconds before
+    /// `match_time`) after which existing predictions can no longer be
+    /// edited (#2205). Only the admin may call this. The window is bounded;
+    /// once set, every match's edit deadline becomes `match_time - grace`.
+    ///
+    /// # Panics
+    /// * `"unauthorized"` — caller is not the admin.
+    /// * `"invalid_edit_grace_window"` — the window is outside the allowed
+    ///   `[MIN_PREDICTION_EDIT_GRACE_SECONDS, MAX_PREDICTION_EDIT_GRACE_SECONDS]`
+    ///   bounds.
+    pub fn set_prediction_edit_grace_seconds(env: Env, caller: Address, grace_seconds: u64) {
+        match admin::set_prediction_edit_grace_seconds(&env, caller, grace_seconds) {
+            Ok(()) => {}
+            Err(AdminError::Unauthorized) => panic!("unauthorized"),
+            Err(AdminError::InvalidEditGraceWindow) => panic!("invalid_edit_grace_window"),
+            Err(_) => panic!("unexpected_error"),
+        }
+    }
+
+    /// Return the configured prediction edit grace window (seconds), or `0`
+    /// when it has never been configured (the per-match `prediction_lock_time`
+    /// governs the edit deadline in that case).
+    pub fn get_prediction_edit_grace_seconds(env: Env) -> u64 {
+        admin::get_prediction_edit_grace_seconds(&env).unwrap_or(0)
+    }
+
     /// Retrieve all matches for an event, sorted by `match_time` ascending.
     ///
     /// Returns a `Vec<Match>` containing every match that belongs to the given

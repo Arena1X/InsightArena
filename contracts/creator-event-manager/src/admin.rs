@@ -45,6 +45,10 @@ pub enum AdminError {
     /// `set_verifier_public_key` was called for an address that is not in
     /// the configured verifier signer set (#1705).
     NotAVerifierSigner = 12,
+    /// `set_prediction_edit_grace_seconds` was called with a window outside
+    /// `[MIN_PREDICTION_EDIT_GRACE_SECONDS, MAX_PREDICTION_EDIT_GRACE_SECONDS]`
+    /// (#2205).
+    InvalidEditGraceWindow = 13,
 }
 
 // ---------------------------------------------------------------------------
@@ -95,6 +99,71 @@ pub fn get_prediction_lock_lead_seconds(env: &Env) -> u64 {
         .persistent()
         .get::<DataKey, u64>(&DataKey::PredictionLockLeadSeconds)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Prediction edit grace window (#2205)
+// ---------------------------------------------------------------------------
+
+/// Configure the prediction edit grace window (seconds before `match_time`)
+/// after which existing predictions can no longer be edited. Only the admin
+/// may call this.
+///
+/// The window is bounded to
+/// `[MIN_PREDICTION_EDIT_GRACE_SECONDS, MAX_PREDICTION_EDIT_GRACE_SECONDS]` so
+/// it always closes strictly before match start — this is what blocks
+/// last-second edits that game a near-certain outcome at kickoff. Once set,
+/// the edit deadline for every match becomes `match_time - grace`; until it is
+/// set, each match's own `prediction_lock_time` governs the edit deadline.
+///
+/// # Errors
+/// * [`AdminError::Unauthorized`] — caller is not the admin.
+/// * [`AdminError::InvalidEditGraceWindow`] — `grace_seconds` is outside the
+///   `[MIN_PREDICTION_EDIT_GRACE_SECONDS, MAX_PREDICTION_EDIT_GRACE_SECONDS]`
+///   bounds.
+///
+/// # Events
+/// Emits `(Symbol("admin"), Symbol("edit_grace_updated"))` with data
+/// `grace_seconds`.
+pub fn set_prediction_edit_grace_seconds(
+    env: &Env,
+    caller: Address,
+    grace_seconds: u64,
+) -> Result<(), AdminError> {
+    require_is_admin(env, &caller)?;
+
+    if grace_seconds < crate::storage_types::MIN_PREDICTION_EDIT_GRACE_SECONDS
+        || grace_seconds > crate::storage_types::MAX_PREDICTION_EDIT_GRACE_SECONDS
+    {
+        return Err(AdminError::InvalidEditGraceWindow);
+    }
+
+    let storage = env.storage().persistent();
+    storage.set(&DataKey::PredictionEditGraceSeconds, &grace_seconds);
+    storage.extend_ttl(
+        &DataKey::PredictionEditGraceSeconds,
+        TTL_LEDGERS,
+        TTL_LEDGERS,
+    );
+
+    env.events().publish(
+        (
+            Symbol::new(env, "admin"),
+            Symbol::new(env, "edit_grace_updated"),
+        ),
+        grace_seconds,
+    );
+
+    Ok(())
+}
+
+/// Return the configured prediction edit grace window (seconds before
+/// `match_time`), or `None` when it has never been configured — in which case
+/// each match's own `prediction_lock_time` governs the edit deadline.
+pub fn get_prediction_edit_grace_seconds(env: &Env) -> Option<u64> {
+    env.storage()
+        .persistent()
+        .get::<DataKey, u64>(&DataKey::PredictionEditGraceSeconds)
 }
 
 // ---------------------------------------------------------------------------

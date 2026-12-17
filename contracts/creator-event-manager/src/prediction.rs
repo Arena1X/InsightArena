@@ -285,11 +285,14 @@ pub fn submit_prediction(
     Ok(prediction_id)
 }
 
-/// Edit the scoreline of an existing prediction (#2204).
+/// Edit the scoreline of an existing prediction (#2204, #2205).
 ///
 /// Edits are only accepted strictly before the match's on-chain edit
-/// deadline, which is derived from the match start
-/// (see `r#match::prediction_edit_deadline`). An edit at or after the
+/// deadline, which is derived from the match start — the configured edit
+/// grace window (`admin::set_prediction_edit_grace_seconds`) closes
+/// `grace` seconds before `match_time`, falling back to the match's
+/// `prediction_lock_time` when no grace window is configured (see
+/// `r#match::prediction_edit_deadline`). An edit at or after the
 /// deadline is rejected with [`PredictionError::EditDeadlinePassed`] and a
 /// `("prediction", "edit_rejected")` event carrying
 /// `(prediction_id, match_id, predictor, deadline, attempted_at)` is emitted.
@@ -331,7 +334,7 @@ pub fn edit_prediction(
     }
 
     let now = env.ledger().timestamp();
-    let deadline = r#match::prediction_edit_deadline(&match_record);
+    let deadline = r#match::prediction_edit_deadline(env, &match_record);
     if now >= deadline {
         emit_prediction_edit_rejected(
             env,
