@@ -1170,3 +1170,33 @@ fn set_season_decay_config_rejects_bps_above_10000() {
     });
     assert!(matches!(result, Err(InsightArenaError::InvalidInput)));
 }
+
+// ── Season-inactivity decay monotonicity (#2377) ─────────────────────────────
+
+/// Decay is deterministic and monotonic: each additional inactive season
+/// beyond the grace period never increases the score, accounts within the
+/// grace period are unaffected, and the result stays within `[0, score]`.
+#[test]
+fn apply_season_inactivity_decay_is_monotonic_and_bounded() {
+    let score = 1000_u32;
+    let grace = 2_u32;
+    let decay_bps = 1500_u32;
+
+    // Active / within-grace accounts are untouched.
+    for inactive in 0..=grace {
+        assert_eq!(apply_season_inactivity_decay(score, inactive, grace, decay_bps), score);
+    }
+
+    let mut previous = score;
+    for inactive in (grace + 1)..=(grace + 40) {
+        let decayed = apply_season_inactivity_decay(score, inactive, grace, decay_bps);
+        // Deterministic: same inputs, same output.
+        assert_eq!(decayed, apply_season_inactivity_decay(score, inactive, grace, decay_bps));
+        // Monotonic non-increasing and bounded.
+        assert!(decayed <= previous);
+        assert!(decayed <= score);
+        previous = decayed;
+    }
+    // First decaying season strictly reduces a non-zero score.
+    assert!(apply_season_inactivity_decay(score, grace + 1, grace, decay_bps) < score);
+}
