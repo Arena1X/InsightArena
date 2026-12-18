@@ -177,15 +177,17 @@ mod ttl_tests {
         let key = DataKey::Position(staker.clone());
         let pos = make_position(staker.clone());
 
-        env.storage().persistent().set(&key, &pos);
-
-        // Should not panic; key must still be present after bump.
-        bump_position(&env, &staker);
-
-        assert!(
-            env.storage().persistent().has(&key),
-            "position must still exist after TTL bump"
-        );
+        // Soroban SDK 22: persistent storage must be accessed inside a contract
+        // context. Use a registered contract address as the context.
+        let contract_id = env.register_contract(None, crate::StakingVault);
+        env.as_contract(&contract_id, || {
+            env.storage().persistent().set(&key, &pos);
+            bump_position(&env, &staker);
+            assert!(
+                env.storage().persistent().has(&key),
+                "position must still exist after TTL bump"
+            );
+        });
     }
 
     // ── Test 2: bump_position is a no-op for non-existent entry ─────────────
@@ -198,17 +200,20 @@ mod ttl_tests {
         let staker = Address::generate(&env);
         let key = DataKey::Position(staker.clone());
 
-        // Key does not exist — simulates post-full-withdrawal state.
-        assert!(!env.storage().persistent().has(&key));
+        let contract_id = env.register_contract(None, crate::StakingVault);
+        env.as_contract(&contract_id, || {
+            // Key does not exist — simulates post-full-withdrawal state.
+            assert!(!env.storage().persistent().has(&key));
 
-        // Must not panic.
-        bump_position(&env, &staker);
+            // Must not panic.
+            bump_position(&env, &staker);
 
-        // Key must still be absent.
-        assert!(
-            !env.storage().persistent().has(&key),
-            "withdrawn entry must remain absent after bump_position no-op"
-        );
+            // Key must still be absent.
+            assert!(
+                !env.storage().persistent().has(&key),
+                "withdrawn entry must remain absent after bump_position no-op"
+            );
+        });
     }
 
     // ── Test 3: threshold < bump guarantees an extension is always possible ───

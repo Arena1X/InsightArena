@@ -34,7 +34,15 @@ fn tiers(env: &Env) -> Vec<LockTier> {
     tiers
 }
 
-fn setup(env: &Env) -> (StakingVaultClient<'static>, Address, Address, TokenClient<'static>, StellarAssetClient<'static>) {
+fn setup(
+    env: &Env,
+) -> (
+    StakingVaultClient<'static>,
+    Address,
+    Address,
+    TokenClient<'static>,
+    StellarAssetClient<'static>,
+) {
     let contract_id = env.register(StakingVault, ());
     let client = StakingVaultClient::new(env, &contract_id);
     let admin = Address::generate(env);
@@ -43,10 +51,16 @@ fn setup(env: &Env) -> (StakingVaultClient<'static>, Address, Address, TokenClie
 
     let unbonding_config = UnbondingConfig {
         cooldown_period: 7 * 86_400, // 7 days
-        penalty_bps: 500,             // 5% penalty
+        penalty_bps: 500,            // 5% penalty
     };
 
-    client.initialize(&admin, &token_address, &fee_source, &tiers(env), &unbonding_config);
+    client.initialize(
+        &admin,
+        &token_address,
+        &fee_source,
+        &tiers(env),
+        &unbonding_config,
+    );
 
     (client, admin, fee_source, token_client, asset_client)
 }
@@ -78,7 +92,13 @@ fn test_double_initialize_reverts() {
         penalty_bps: 500,
     };
 
-    let result = client.try_initialize(&admin, &token.address, &fee_source, &tiers(&env), &unbonding_config);
+    let result = client.try_initialize(
+        &admin,
+        &token.address,
+        &fee_source,
+        &tiers(&env),
+        &unbonding_config,
+    );
     assert_eq!(result, Err(Ok(StakingError::AlreadyInitialized)));
 }
 
@@ -302,7 +322,7 @@ fn test_set_paused_blocks_stake() {
 fn test_invalid_penalty_config_rejected() {
     let env = Env::default();
     env.mock_all_auths();
-    
+
     let contract_id = env.register(StakingVault, ());
     let client = StakingVaultClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
@@ -315,7 +335,13 @@ fn test_invalid_penalty_config_rejected() {
         penalty_bps: 10_001, // Invalid: exceeds max
     };
 
-    let result = client.try_initialize(&admin, &token_address, &fee_source, &tiers(&env), &invalid_config);
+    let result = client.try_initialize(
+        &admin,
+        &token_address,
+        &fee_source,
+        &tiers(&env),
+        &invalid_config,
+    );
     assert_eq!(result, Err(Ok(StakingError::InvalidPenaltyConfig)));
 }
 
@@ -348,7 +374,7 @@ fn test_request_unlock_after_lock_elapsed_succeeds() {
     client.stake(&staker, &1_000, &lock_duration);
 
     let position = client.get_position(&staker).unwrap();
-    
+
     // Move time to after lock expires
     env.ledger().with_mut(|l| l.timestamp = position.unlock_at);
 
@@ -373,7 +399,7 @@ fn test_early_withdrawal_applies_penalty() {
     client.stake(&staker, &1_000, &lock_duration);
 
     let position = client.get_position(&staker).unwrap();
-    
+
     // Move time to after lock expires
     env.ledger().with_mut(|l| l.timestamp = position.unlock_at);
 
@@ -407,7 +433,7 @@ fn test_withdrawal_after_cooldown_no_penalty() {
     client.stake(&staker, &1_000, &lock_duration);
 
     let position = client.get_position(&staker).unwrap();
-    
+
     // Move time to after lock expires
     env.ledger().with_mut(|l| l.timestamp = position.unlock_at);
 
@@ -415,10 +441,11 @@ fn test_withdrawal_after_cooldown_no_penalty() {
     client.request_unlock(&staker, &1_000);
 
     let position_unlocked = client.get_position(&staker).unwrap();
-    
+
     // Move time to after cooldown period (7 days)
     let cooldown_period = 7 * 86_400;
-    env.ledger().with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + cooldown_period);
+    env.ledger()
+        .with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + cooldown_period);
 
     // Withdraw after cooldown - no penalty
     client.withdraw(&staker);
@@ -455,19 +482,19 @@ fn test_penalty_routes_to_reward_pool() {
 
     let staker1 = Address::generate(&env);
     let staker2 = Address::generate(&env);
-    
+
     asset.mint(&staker1, &1_000_000);
     asset.mint(&staker2, &1_000_000);
     asset.mint(&fee_source, &1_000_000);
 
     // Staker1 stakes and will exit early (penalty)
     client.stake(&staker1, &1_000, &(30 * 86_400));
-    
+
     // Staker2 stays staked
     client.stake(&staker2, &1_000, &(30 * 86_400));
 
     let position1 = client.get_position(&staker1).unwrap();
-    
+
     // Move time to after lock expires
     env.ledger().with_mut(|l| l.timestamp = position1.unlock_at);
 
@@ -494,7 +521,7 @@ fn test_partial_unlock_request() {
     client.stake(&staker, &2_000, &lock_duration);
 
     let position = client.get_position(&staker).unwrap();
-    
+
     // Move time to after lock expires
     env.ledger().with_mut(|l| l.timestamp = position.unlock_at);
 
@@ -507,7 +534,8 @@ fn test_partial_unlock_request() {
 
     // Wait for cooldown
     let cooldown_period = 7 * 86_400;
-    env.ledger().with_mut(|l| l.timestamp = position_after_request.unlock_requested_at + cooldown_period);
+    env.ledger()
+        .with_mut(|l| l.timestamp = position_after_request.unlock_requested_at + cooldown_period);
 
     // Withdraw
     client.withdraw(&staker);
@@ -534,7 +562,7 @@ fn test_unlock_request_exceeding_stake_fails() {
     client.stake(&staker, &1_000, &lock_duration);
 
     let position = client.get_position(&staker).unwrap();
-    
+
     // Move time to after lock expires
     env.ledger().with_mut(|l| l.timestamp = position.unlock_at);
 
@@ -559,7 +587,7 @@ fn test_withdrawal_claims_pending_rewards() {
     client.deposit_fees(&fee_source, &500);
 
     let position = client.get_position(&staker).unwrap();
-    
+
     // Move time to after lock expires
     env.ledger().with_mut(|l| l.timestamp = position.unlock_at);
 
@@ -569,7 +597,8 @@ fn test_withdrawal_claims_pending_rewards() {
     // Wait for cooldown
     let position_unlocked = client.get_position(&staker).unwrap();
     let cooldown_period = 7 * 86_400;
-    env.ledger().with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + cooldown_period);
+    env.ledger()
+        .with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + cooldown_period);
 
     // Withdraw - should include rewards
     client.withdraw(&staker);
@@ -593,7 +622,7 @@ fn test_get_unbonding_config() {
 fn test_zero_penalty_config_allows_penalty_free_early_withdrawal() {
     let env = Env::default();
     env.mock_all_auths();
-    
+
     let contract_id = env.register(StakingVault, ());
     let client = StakingVaultClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
@@ -605,7 +634,13 @@ fn test_zero_penalty_config_allows_penalty_free_early_withdrawal() {
         cooldown_period: 7 * 86_400,
         penalty_bps: 0, // No penalty
     };
-    client.initialize(&admin, &token_address, &fee_source, &tiers(&env), &unbonding_config);
+    client.initialize(
+        &admin,
+        &token_address,
+        &fee_source,
+        &tiers(&env),
+        &unbonding_config,
+    );
 
     let staker = Address::generate(&env);
     asset_client.mint(&staker, &1_000_000);
@@ -616,7 +651,7 @@ fn test_zero_penalty_config_allows_penalty_free_early_withdrawal() {
     env.ledger().with_mut(|l| l.timestamp = position.unlock_at);
 
     client.request_unlock(&staker, &1_000);
-    
+
     // Withdraw immediately (before cooldown) - should get full amount with 0 penalty
     client.withdraw(&staker);
 
@@ -627,7 +662,7 @@ fn test_zero_penalty_config_allows_penalty_free_early_withdrawal() {
 fn test_max_penalty_config_takes_entire_amount() {
     let env = Env::default();
     env.mock_all_auths();
-    
+
     let contract_id = env.register(StakingVault, ());
     let client = StakingVaultClient::new(&env, &contract_id);
     let admin = Address::generate(&env);
@@ -639,7 +674,13 @@ fn test_max_penalty_config_takes_entire_amount() {
         cooldown_period: 7 * 86_400,
         penalty_bps: 10_000, // 100% penalty
     };
-    client.initialize(&admin, &token_address, &fee_source, &tiers(&env), &unbonding_config);
+    client.initialize(
+        &admin,
+        &token_address,
+        &fee_source,
+        &tiers(&env),
+        &unbonding_config,
+    );
 
     let staker = Address::generate(&env);
     asset_client.mint(&staker, &1_000_000);
@@ -650,7 +691,7 @@ fn test_max_penalty_config_takes_entire_amount() {
     env.ledger().with_mut(|l| l.timestamp = position.unlock_at);
 
     client.request_unlock(&staker, &1_000);
-    
+
     // Withdraw immediately - should get 0 (100% penalty)
     client.withdraw(&staker);
 
@@ -696,20 +737,21 @@ fn test_withdrawal_with_boosted_shares() {
 
     let position = client.get_position(&staker).unwrap();
     assert_eq!(position.shares, 1_500); // 1.5x boost
-    
+
     env.ledger().with_mut(|l| l.timestamp = position.unlock_at);
 
     client.request_unlock(&staker, &1_000);
-    
+
     // Wait for cooldown
     let position_unlocked = client.get_position(&staker).unwrap();
-    env.ledger().with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + 7 * 86_400);
+    env.ledger()
+        .with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + 7 * 86_400);
 
     client.withdraw(&staker);
 
     // Should withdraw full amount
     assert_eq!(token.balance(&staker), 1_000_000);
-    
+
     let position_after = client.get_position(&staker).unwrap();
     assert_eq!(position_after.shares, 0);
     assert_eq!(position_after.amount, 0);
@@ -729,14 +771,15 @@ fn test_partial_withdrawal_maintains_correct_share_ratio() {
 
     let position = client.get_position(&staker).unwrap();
     assert_eq!(position.shares, 4_000); // 2.0x boost
-    
+
     env.ledger().with_mut(|l| l.timestamp = position.unlock_at);
 
     // Unlock half
     client.request_unlock(&staker, &1_000);
-    
+
     let position_unlocked = client.get_position(&staker).unwrap();
-    env.ledger().with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + 7 * 86_400);
+    env.ledger()
+        .with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + 7 * 86_400);
 
     client.withdraw(&staker);
 
@@ -754,19 +797,19 @@ fn test_penalty_calculation_with_different_amounts() {
 
     let staker1 = Address::generate(&env);
     let staker2 = Address::generate(&env);
-    
+
     asset.mint(&staker1, &1_000_000);
     asset.mint(&staker2, &1_000_000);
 
     // Staker1: 1000 tokens
     client.stake(&staker1, &1_000, &(30 * 86_400));
-    
+
     // Staker2: 10000 tokens
     client.stake(&staker2, &10_000, &(30 * 86_400));
 
     let position1 = client.get_position(&staker1).unwrap();
     let position2 = client.get_position(&staker2).unwrap();
-    
+
     env.ledger().with_mut(|l| l.timestamp = position1.unlock_at);
 
     // Staker1 requests unlock and withdraws early
@@ -777,11 +820,12 @@ fn test_penalty_calculation_with_different_amounts() {
     // But staker1's penalty (50) gets distributed to staker2
     // Staker1 has 0 shares now, so doesn't get any of the penalty back
     assert_eq!(token.balance(&staker1), 999_950);
-    
+
     // Now staker2 withdraws (after waiting for cooldown to avoid getting penalty)
     client.request_unlock(&staker2, &10_000);
     let position2_unlocked = client.get_position(&staker2).unwrap();
-    env.ledger().with_mut(|l| l.timestamp = position2_unlocked.unlock_requested_at + 7 * 86_400);
+    env.ledger()
+        .with_mut(|l| l.timestamp = position2_unlocked.unlock_requested_at + 7 * 86_400);
     client.withdraw(&staker2);
 
     // Staker2: 10000 + 50 (from staker1's penalty) = 10050
@@ -808,7 +852,7 @@ fn test_cooldown_exactly_at_boundary() {
 
     let position_unlocked = client.get_position(&staker).unwrap();
     let cooldown_end = position_unlocked.unlock_requested_at + 7 * 86_400;
-    
+
     // Exactly at cooldown end (should be penalty-free)
     env.ledger().with_mut(|l| l.timestamp = cooldown_end);
 
@@ -836,7 +880,7 @@ fn test_cooldown_one_second_before_boundary() {
 
     let position_unlocked = client.get_position(&staker).unwrap();
     let cooldown_end = position_unlocked.unlock_requested_at + 7 * 86_400;
-    
+
     // One second before cooldown end (should have penalty)
     env.ledger().with_mut(|l| l.timestamp = cooldown_end - 1);
 
@@ -865,7 +909,7 @@ fn test_unstake_legacy_bypasses_unbonding() {
 
     // Should get full amount immediately (no cooldown, no penalty)
     assert_eq!(token.balance(&staker), 1_000_000);
-    
+
     let position_after = client.get_position(&staker).unwrap();
     assert_eq!(position_after.amount, 0);
     assert_eq!(position_after.pending_unlock_amount, 0); // Never set
@@ -880,7 +924,7 @@ fn test_multiple_stakers_penalties_distributed_correctly() {
     let staker1 = Address::generate(&env);
     let staker2 = Address::generate(&env);
     let staker3 = Address::generate(&env);
-    
+
     asset.mint(&staker1, &1_000_000);
     asset.mint(&staker2, &1_000_000);
     asset.mint(&staker3, &1_000_000);
@@ -900,7 +944,7 @@ fn test_multiple_stakers_penalties_distributed_correctly() {
     // Penalty of 50 distributed equally: 25 each to staker2 and staker3
     let pending2 = client.pending_rewards(&staker2);
     let pending3 = client.pending_rewards(&staker3);
-    
+
     assert_eq!(pending2, 25);
     assert_eq!(pending3, 25);
 }
@@ -922,8 +966,9 @@ fn test_staking_after_withdrawal_resets_unlock_state() {
 
     client.request_unlock(&staker, &1_000);
     let position_unlocked = client.get_position(&staker).unwrap();
-    env.ledger().with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + 7 * 86_400);
-    
+    env.ledger()
+        .with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + 7 * 86_400);
+
     client.withdraw(&staker);
 
     // Second stake cycle
@@ -961,7 +1006,8 @@ fn test_withdrawal_with_accumulated_rewards_over_time() {
 
     client.request_unlock(&staker, &1_000);
     let position_unlocked = client.get_position(&staker).unwrap();
-    env.ledger().with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + 7 * 86_400);
+    env.ledger()
+        .with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + 7 * 86_400);
 
     client.withdraw(&staker);
 
@@ -988,7 +1034,7 @@ fn test_early_withdrawal_with_rewards_applies_penalty_only_to_principal() {
     env.ledger().with_mut(|l| l.timestamp = position.unlock_at);
 
     client.request_unlock(&staker, &1_000);
-    
+
     // Withdraw early (penalty on principal only)
     client.withdraw(&staker);
 
@@ -1126,9 +1172,10 @@ fn test_large_amounts_no_overflow() {
     env.ledger().with_mut(|l| l.timestamp = position.unlock_at);
 
     client.request_unlock(&staker, &large_amount);
-    
+
     let position_unlocked = client.get_position(&staker).unwrap();
-    env.ledger().with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + 7 * 86_400);
+    env.ledger()
+        .with_mut(|l| l.timestamp = position_unlocked.unlock_requested_at + 7 * 86_400);
 
     // Should handle large amounts without overflow
     client.withdraw(&staker);
@@ -1353,9 +1400,8 @@ fn test_many_small_deposits_never_overpay_and_do_not_drift() {
                 claimed += paid;
             }
         }
-        let outstanding = client.pending_rewards(&a)
-            + client.pending_rewards(&b)
-            + client.pending_rewards(&c);
+        let outstanding =
+            client.pending_rewards(&a) + client.pending_rewards(&b) + client.pending_rewards(&c);
         assert!(claimed + outstanding <= funded, "rewards exceed funding");
     }
 

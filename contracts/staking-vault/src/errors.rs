@@ -4,6 +4,11 @@ use soroban_sdk::contracterror;
 ///
 /// NOTE: `#[contracterror]` enums are hard-capped at 50 XDR cases. Group new
 /// codes into the existing sections and leave numeric gaps for future growth.
+///
+/// STABILITY RULE: existing discriminants are frozen. New variants are always
+/// appended after the highest existing code. Never renumber, reorder, or remove
+/// a variant — doing so would break any client that pattern-matches on the raw
+/// `u32` wire value.
 #[contracterror]
 #[derive(Clone, Debug, Eq, PartialEq, Copy)]
 pub enum StakingError {
@@ -20,9 +25,9 @@ pub enum StakingError {
     // ── Staking ───────────────────────────────────────────────────────────────
     /// No stake position exists for the given address.
     PositionNotFound = 10,
-    /// Stake amount is zero or negative.
+    /// Stake or unstake amount is zero or negative.
     InvalidAmount = 11,
-    /// Requested unstake amount exceeds the staker's balance.
+    /// Requested unstake amount exceeds the staker's staked balance.
     InsufficientStake = 12,
     /// The lock period on this position has not yet elapsed.
     LockNotElapsed = 13,
@@ -45,7 +50,8 @@ pub enum StakingError {
     WithdrawalLocked = 30,
     /// Penalty configuration exceeds maximum (10_000 bps).
     InvalidPenaltyConfig = 31,
-    /// No pending unlock exists for this position.
+    /// No pending unlock exists for this position (no prior `request_unlock`
+    /// call, or `pending_unlock_amount` is zero).
     NoPendingUnlock = 32,
     /// Unstake cooldown exceeds `config::MAX_UNSTAKE_COOLDOWN`.
     InvalidCooldown = 33,
@@ -54,6 +60,10 @@ pub enum StakingError {
     /// Immediate `unstake` is disabled while an unstake cooldown is configured;
     /// use `request_unstake` / `complete_unstake` instead.
     CooldownRequired = 35,
+    /// No pending unstake request exists for this address (no prior
+    /// `request_unstake` call). Distinct from `NoPendingUnlock`, which covers
+    /// the `request_unlock` / `withdraw` path.
+    NoUnstakeRequest = 36,
 
     // ── General ───────────────────────────────────────────────────────────────
     /// A checked arithmetic operation overflowed.
@@ -62,4 +72,8 @@ pub enum StakingError {
     Paused = 101,
     /// An argument failed basic validation not covered by a more specific code.
     InvalidInput = 102,
+    /// A fee or reward distribution amount is zero or negative. Distinct from
+    /// `InvalidAmount` (which covers user staking amounts) so clients can
+    /// tell apart a zero-stake call from a zero-fee-deposit call.
+    DepositAmountZero = 103,
 }

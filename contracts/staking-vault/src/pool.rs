@@ -17,7 +17,7 @@ use soroban_sdk::Env;
 
 use crate::config::REWARD_PRECISION;
 use crate::errors::StakingError;
-use crate::storage_types::{Position, PoolState};
+use crate::storage_types::{PoolState, Position};
 
 /// Fixed-point precision for `acc_reward_per_share`.
 pub const ACC_PRECISION: i128 = REWARD_PRECISION;
@@ -35,7 +35,7 @@ pub const ACC_PRECISION: i128 = REWARD_PRECISION;
 /// ACC_PRECISION * pending_rewards + reward_remainder` holds exactly.
 pub fn distribute(_env: &Env, pool: &mut PoolState, amount: i128) -> Result<(), StakingError> {
     if amount <= 0 {
-        return Err(StakingError::InvalidAmount);
+        return Err(StakingError::DepositAmountZero);
     }
 
     if pool.total_shares == 0 {
