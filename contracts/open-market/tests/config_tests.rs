@@ -649,10 +649,21 @@ fn set_volume_fee_config_fails_when_paused() {
 }
 
 #[test]
-fn update_protocol_fee_accepts_zero_bps() {
+fn reinitialize_fails_and_preserves_original_config() {
     let env = Env::default();
-    let (client, _admin, _oracle) = deploy_initialized(&env);
+    let (client, admin, oracle) = deploy_initialized(&env);
 
-    client.update_protocol_fee(&0_u32);
-    assert_eq!(client.get_config().protocol_fee_bps, 0);
+    let other_admin = Address::generate(&env);
+    let other_oracle = Address::generate(&env);
+    let result =
+        client.try_initialize(&other_admin, &other_oracle, &500_u32, &register_token(&env));
+    assert!(matches!(
+        result,
+        Err(Ok(InsightArenaError::AlreadyInitialized))
+    ));
+
+    let config = client.get_config();
+    assert_eq!(config.admin, admin);
+    assert_eq!(config.oracle_address, oracle);
+    assert_eq!(config.protocol_fee_bps, 200);
 }

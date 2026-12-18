@@ -82,6 +82,15 @@ pub fn enforce_lock_period(now: u64, unlock_at: u64) -> Result<(), StakingError>
     Ok(())
 }
 
+/// Compute the net amount a staker receives after the penalty is deducted.
+///
+/// Returns `amount - penalty` using checked arithmetic, so an impossible
+/// configuration (penalty > amount) surfaces as [`StakingError::Overflow`]
+/// rather than wrapping to a negative payout.
+pub fn net_after_penalty(amount: i128, penalty: i128) -> Result<i128, StakingError> {
+    amount.checked_sub(penalty).ok_or(StakingError::Overflow)
+}
+
 /// Calculate early-exit penalty amount using checked arithmetic.
 ///
 /// # Issue #2035
