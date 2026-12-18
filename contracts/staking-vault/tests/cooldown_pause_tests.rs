@@ -144,7 +144,7 @@ fn withdrawal_after_cooldown_succeeds() {
 
     // A completed request cannot be paid twice.
     let result = s.client.try_complete_unstake(&staker);
-    assert_eq!(result, Err(Ok(StakingError::NoPendingUnlock)));
+    assert_eq!(result, Err(Ok(StakingError::NoUnstakeRequest)));
 }
 
 #[test]

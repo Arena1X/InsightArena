@@ -41,6 +41,12 @@ impl FeeLedger {
     }
 }
 
+impl Default for FeeLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Fees still available to withdraw: `accrued - withdrawn`.
 pub fn outstanding(ledger: &FeeLedger) -> Result<i128, StakingError> {
     ledger
@@ -57,7 +63,7 @@ pub fn outstanding(ledger: &FeeLedger) -> Result<i128, StakingError> {
 /// Returns the fee recorded for this operation.
 pub fn accrue(ledger: &mut FeeLedger, principal: i128, fee_bps: u32) -> Result<i128, StakingError> {
     if principal <= 0 {
-        return Err(StakingError::InvalidAmount);
+        return Err(StakingError::DepositAmountZero);
     }
     if fee_bps as i128 > FEE_BPS_DENOMINATOR {
         return Err(StakingError::InvalidInput);
@@ -84,7 +90,7 @@ pub fn accrue(ledger: &mut FeeLedger, principal: i128, fee_bps: u32) -> Result<i
 /// balance, so `withdrawn` never exceeds `accrued`.
 pub fn withdraw_fees(ledger: &mut FeeLedger, amount: i128) -> Result<(), StakingError> {
     if amount <= 0 {
-        return Err(StakingError::InvalidAmount);
+        return Err(StakingError::DepositAmountZero);
     }
 
     let available = outstanding(ledger)?;
@@ -103,7 +109,7 @@ fn load_ledger(env: &Env) -> FeeLedger {
     env.storage()
         .instance()
         .get(&FeeDataKey::Ledger)
-        .unwrap_or_else(FeeLedger::new)
+        .unwrap_or_default()
 }
 
 fn save_ledger(env: &Env, ledger: &FeeLedger) {
@@ -119,7 +125,7 @@ pub fn deposit_fees(env: &Env, from: Address, amount: i128) -> Result<(), Stakin
     from.require_auth();
 
     if amount <= 0 {
-        return Err(StakingError::InvalidAmount);
+        return Err(StakingError::DepositAmountZero);
     }
 
     let config = env
