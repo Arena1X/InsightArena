@@ -647,3 +647,23 @@ fn set_volume_fee_config_fails_when_paused() {
     let result = client.try_update_volume_fee_config(&admin, &current);
     assert!(matches!(result, Err(Ok(InsightArenaError::Paused))));
 }
+
+#[test]
+fn reinitialize_fails_and_preserves_original_config() {
+    let env = Env::default();
+    let (client, admin, oracle) = deploy_initialized(&env);
+
+    let other_admin = Address::generate(&env);
+    let other_oracle = Address::generate(&env);
+    let result =
+        client.try_initialize(&other_admin, &other_oracle, &500_u32, &register_token(&env));
+    assert!(matches!(
+        result,
+        Err(Ok(InsightArenaError::AlreadyInitialized))
+    ));
+
+    let config = client.get_config();
+    assert_eq!(config.admin, admin);
+    assert_eq!(config.oracle_address, oracle);
+    assert_eq!(config.protocol_fee_bps, 200);
+}
