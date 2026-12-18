@@ -1048,3 +1048,40 @@ fn early_exit_fee_bounds_check() {
     let res = client.try_set_early_exit_fee_bps(&attacker, &500_u32);
     assert!(matches!(res, Err(Ok(InsightArenaError::Unauthorized))));
 }
+
+// ── Fee split always sums to the total (#2376) ──────────────────────────────
+
+/// Every split accepted by `set_treasury_split` must sum exactly to
+/// `TOTAL_TREASURY_LP_SPLIT_BPS`; any split off the total by a single bp is
+/// rejected and leaves the stored split unchanged.
+#[test]
+fn treasury_split_accepted_values_always_sum_to_total() {
+    let env = Env::default();
+    let (client, admin, _) = setup(&env);
+    let treasury = Address::generate(&env);
+
+    for treasury_bps in [0_u32, 1, 2_500, 5_000, 7_500, 9_999, 10_000] {
+        let lp_bps = TOTAL_TREASURY_LP_SPLIT_BPS - treasury_bps;
+        client.set_treasury_split(&admin, &treasury, &treasury_bps, &lp_bps);
+
+        let cfg = client.get_config();
+        assert_eq!(cfg.treasury_split_bps, treasury_bps);
+        assert_eq!(cfg.lp_split_bps, lp_bps);
+        assert_eq!(
+            cfg.treasury_split_bps + cfg.lp_split_bps,
+            TOTAL_TREASURY_LP_SPLIT_BPS
+        );
+
+        // Off-by-one in either direction is rejected and does not mutate config.
+        if lp_bps > 0 {
+            let res = client.try_set_treasury_split(&admin, &treasury, &treasury_bps, &(lp_bps - 1));
+            assert!(matches!(res, Err(Ok(InsightArenaError::InvalidFee))));
+        }
+        let res = client.try_set_treasury_split(&admin, &treasury, &treasury_bps, &(lp_bps + 1));
+        assert!(matches!(res, Err(Ok(InsightArenaError::InvalidFee))));
+
+        let after = client.get_config();
+        assert_eq!(after.treasury_split_bps, treasury_bps);
+        assert_eq!(after.lp_split_bps, lp_bps);
+    }
+}

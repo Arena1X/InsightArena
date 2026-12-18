@@ -2638,3 +2638,49 @@ fn test_get_conditional_markets_two_direct_children_excludes_grandchild() {
     assert_eq!(b_children.len(), 1);
     assert_eq!(b_children.get(0).unwrap().market_id, d);
 }
+
+// ── Issue #2382: cancelled dependency is handled explicitly ─────────────────
+
+/// When the parent market is cancelled, it never becomes resolved, so its
+/// conditional child can never satisfy the dependency check in
+/// `resolve_market`. Even once the child's own resolution time has passed,
+/// resolving the child must revert with `ParentNotResolved` and leave the
+/// child cancelled (via `deactivate_conditional_market`) and unresolved.
+#[test]
+fn test_resolve_child_after_parent_cancelled_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, oracle) = deploy_with_admin_and_oracle(&env);
+    let creator = Address::generate(&env);
+
+    let parent_id = client.create_market(&creator, &default_params(&env));
+    let child_id = client.create_conditional_market(
+        &creator,
+        &parent_id,
+        &symbol_short!("yes"),
+        &conditional_params(&env, &client, parent_id),
+    );
+
+    client.cancel_market(&admin, &parent_id);
+
+    // Move past the child's resolution time so only the dependency blocks it.
+    let child = read_market(&env, &client, child_id);
+    set_timestamp(&env, child.resolution_time);
+
+    let result = client.try_resolve_market(&oracle, &child_id, &symbol_short!("yes"));
+    assert!(
+        matches!(result, Err(Ok(InsightArenaError::ParentNotResolved))),
+        "child of a cancelled parent must not resolve, got {:?}",
+        result
+    );
+
+    let parent_after = read_market(&env, &client, parent_id);
+    assert!(parent_after.is_cancelled);
+    assert!(!parent_after.is_resolved);
+
+    let child_after = read_market(&env, &client, child_id);
+    assert!(child_after.is_cancelled, "child must be cancelled with its parent");
+    assert!(!child_after.is_resolved, "child must remain unresolved");
+    assert!(child_after.resolved_outcome.is_none());
+    assert!(!read_conditional(&env, &client, child_id).is_activated);
+}

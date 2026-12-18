@@ -1097,3 +1097,35 @@ fn test_reset_season_points_fails_when_paused() {
     assert_eq!(result, Err(Ok(InsightArenaError::Paused)));
 }
 
+
+// ── Vesting: no schedule means nothing claimable (#2378) ─────────────────────
+
+/// A user with no vesting schedule for a season (e.g. before the season is
+/// finalized, or a non-participant) cannot read or claim any vested reward,
+/// and no tokens leave the contract.
+#[test]
+fn test_vesting_without_schedule_is_not_claimable() {
+    let env = Env::default();
+    let (client, xlm_token, admin, _oracle) = deploy(&env);
+    let user = Address::generate(&env);
+
+    let now = env.ledger().timestamp();
+    fund(&env, &xlm_token, &admin, 100_000_000);
+    approve_reward_pool(&env, &xlm_token, &admin, &client.address, 50_000_000);
+    let season_id = client.create_season(&admin, &(now + 10), &(now + 1_000), &50_000_000);
+
+    let token = TokenClient::new(&env, &xlm_token);
+    let escrow_before = token.balance(&client.address);
+
+    assert_eq!(
+        client.try_get_vesting_schedule(&season_id, &user),
+        Err(Ok(InsightArenaError::NotAParticipant))
+    );
+    assert_eq!(
+        client.try_claim_vested_reward(&user, &season_id),
+        Err(Ok(InsightArenaError::NotAParticipant))
+    );
+
+    assert_eq!(token.balance(&user), 0);
+    assert_eq!(token.balance(&client.address), escrow_before);
+}

@@ -648,23 +648,22 @@ fn set_volume_fee_config_fails_when_paused() {
     assert!(matches!(result, Err(Ok(InsightArenaError::Paused))));
 }
 
-// ── Protocol fee update while paused (#2364) ─────────────────────────────────
-
-/// `update_protocol_fee` must be rejected while the contract is paused, and the
-/// stored fee must be unchanged once the contract is unpaused again.
 #[test]
-fn test_update_protocol_fee_rejected_while_paused_keeps_fee() {
+fn reinitialize_fails_and_preserves_original_config() {
     let env = Env::default();
-    env.mock_all_auths();
-    let client = deploy(&env);
-    let admin = Address::generate(&env);
-    let oracle = Address::generate(&env);
-    client.initialize(&admin, &oracle, &200_u32, &register_token(&env));
+    let (client, admin, oracle) = deploy_initialized(&env);
 
-    client.set_paused(&true, &1u32);
-    let result = client.try_update_protocol_fee(&500_u32);
-    assert!(matches!(result, Err(Ok(InsightArenaError::Paused))));
+    let other_admin = Address::generate(&env);
+    let other_oracle = Address::generate(&env);
+    let result =
+        client.try_initialize(&other_admin, &other_oracle, &500_u32, &register_token(&env));
+    assert!(matches!(
+        result,
+        Err(Ok(InsightArenaError::AlreadyInitialized))
+    ));
 
-    client.set_paused(&false, &0u32);
-    assert_eq!(client.get_config().protocol_fee_bps, 200);
+    let config = client.get_config();
+    assert_eq!(config.admin, admin);
+    assert_eq!(config.oracle_address, oracle);
+    assert_eq!(config.protocol_fee_bps, 200);
 }

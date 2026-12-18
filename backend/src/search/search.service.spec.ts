@@ -1,4 +1,5 @@
 // backend/src/search/search.service.spec.ts
+import { BadRequestException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
@@ -59,6 +60,54 @@ function makeQb<T>(results: T[], count?: number): MockQb<T> {
     }),
   } as unknown as MockQb<T>;
   return qb;
+}
+
+/**
+ * Builds a SearchService wired to the supplied query-builder mocks. Used by
+ * tests that need a fresh service with per-case repository results (e.g. the
+ * fuzzySearch() ranking tests) instead of the shared beforeEach() fixtures.
+ */
+async function createServiceWith(qbs: {
+  market: MockQb<Market>;
+  user: MockQb<User>;
+  competition: MockQb<Competition>;
+  creatorEvent: MockQb<CreatorEvent>;
+}): Promise<SearchService> {
+  const cache = {
+    get: jest.fn().mockResolvedValue(undefined),
+    set: jest.fn().mockResolvedValue(undefined),
+  };
+  const dataSource = { query: jest.fn().mockResolvedValue([undefined, 0]) };
+
+  const module = await Test.createTestingModule({
+    providers: [
+      SearchService,
+      {
+        provide: getRepositoryToken(Market),
+        useValue: { createQueryBuilder: jest.fn().mockReturnValue(qbs.market) },
+      },
+      {
+        provide: getRepositoryToken(User),
+        useValue: { createQueryBuilder: jest.fn().mockReturnValue(qbs.user) },
+      },
+      {
+        provide: getRepositoryToken(Competition),
+        useValue: {
+          createQueryBuilder: jest.fn().mockReturnValue(qbs.competition),
+        },
+      },
+      {
+        provide: getRepositoryToken(CreatorEvent),
+        useValue: {
+          createQueryBuilder: jest.fn().mockReturnValue(qbs.creatorEvent),
+        },
+      },
+      { provide: CACHE_MANAGER, useValue: cache },
+      { provide: DataSource, useValue: dataSource },
+    ],
+  }).compile();
+
+  return module.get<SearchService>(SearchService);
 }
 
 describe('SearchService', () => {
@@ -1288,6 +1337,199 @@ describe('SearchService', () => {
       expect(result.markets[0].relevance_score).toBeGreaterThan(
         result.markets[1].relevance_score,
       );
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // fuzzySearch() — typo tolerance + deterministic trigram ranking
+  // -------------------------------------------------------------------------
+
+  describe('fuzzySearch()', () => {
+    /** Trigram row shape: `sim` is the addSelect('...', 'sim') alias. */
+    const mkMarket = (o: Partial<Record<string, unknown>>): Market =>
+      ({
+        id: 'm',
+        title: 'title',
+        sim: '0.5',
+        description: null,
+        created_at: new Date('2026-01-01'),
+        ...o,
+      }) as unknown as Market;
+
+    const mkUser = (o: Partial<Record<string, unknown>>): User =>
+      ({
+        id: 'u',
+        username: 'user',
+        sim: '0.5',
+        created_at: new Date('2026-01-01'),
+        ...o,
+      }) as unknown as User;
+
+    const emptyQbs = () => ({
+      market: makeQb<Market>([]),
+      user: makeQb<User>([]),
+      competition: makeQb<Competition>([]),
+      creatorEvent: makeQb<CreatorEvent>([]),
+    });
+
+    it('returns the intended market for a single-typo query', async () => {
+      const market = mkMarket({
+        id: 'm-messi',
+        title: 'Lionel Messi next goal',
+        sim: '0.46',
+      });
+      const svc = await createServiceWith({
+        ...emptyQbs(),
+        market: makeQb([market]),
+      });
+
+      // "messy" is a typo for "messi" — FTS would miss it, trigram should not
+      const result = await svc.fuzzySearch({ query: 'messy', threshold: 0.3 });
+
+      expect(result.data).toHaveLength(1);
+      expect(result.data[0].id).toBe('m-messi');
+      expect(result.data[0].title).toBe('Lionel Messi next goal');
+      expect(result.data[0].similarity).toBeCloseTo(0.46, 2);
+      expect(result.query).toBe('messy');
+    });
+
+    it('passes the configurable threshold into the similarity filter', async () => {
+      const qbs = emptyQbs();
+      const svc = await createServiceWith(qbs);
+
+      await svc.fuzzySearch({ query: 'messy', threshold: 0.6 });
+
+      expect(qbs.market.andWhere).toHaveBeenCalledWith(
+        expect.stringContaining('>= :threshold'),
+        expect.objectContaining({ threshold: 0.6 }),
+      );
+    });
+
+    it('defaults the threshold to 0.1 when none is supplied', async () => {
+      const qbs = emptyQbs();
+      const svc = await createServiceWith(qbs);
+
+      await svc.fuzzySearch({ query: 'messy' });
+
+      expect(qbs.market.andWhere).toHaveBeenCalledWith(
+        expect.stringContaining('>= :threshold'),
+        expect.objectContaining({ threshold: 0.1 }),
+      );
+    });
+
+    it('ranks exact title match over prefix match over fuzzy match, regardless of raw similarity', async () => {
+      // DB returns rows out of order; the fuzzier rows even have HIGHER sim.
+      const exact = mkMarket({ id: 'm-exact', title: 'messi', sim: '0.5' });
+      const prefix = mkMarket({
+        id: 'm-prefix',
+        title: 'messi goals',
+        sim: '0.9',
+      });
+      const fuzzy = mkMarket({
+        id: 'm-fuzzy',
+        title: 'lionel messi',
+        sim: '0.95',
+      });
+      const svc = await createServiceWith({
+        ...emptyQbs(),
+        market: makeQb([fuzzy, prefix, exact]),
+      });
+
+      const result = await svc.fuzzySearch({ query: 'messi', threshold: 0.1 });
+
+      expect(result.data.map((d) => d.id)).toEqual([
+        'm-exact',
+        'm-prefix',
+        'm-fuzzy',
+      ]);
+    });
+
+    it('breaks ties by most recent created_at within the same match tier', async () => {
+      const older = mkMarket({
+        id: 'm-old',
+        title: 'messi',
+        sim: '0.5',
+        created_at: new Date('2026-01-01'),
+      });
+      const newer = mkMarket({
+        id: 'm-new',
+        title: 'messi',
+        sim: '0.5',
+        created_at: new Date('2026-06-01'),
+      });
+      const svc = await createServiceWith({
+        ...emptyQbs(),
+        market: makeQb([older, newer]),
+      });
+
+      const result = await svc.fuzzySearch({ query: 'messi', threshold: 0.1 });
+
+      expect(result.data.map((d) => d.id)).toEqual(['m-new', 'm-old']);
+    });
+
+    it('is deterministic: identical rows in any input order tie-break by id', async () => {
+      // Same tier, similarity, created_at and title → only id can order them.
+      const common = {
+        title: 'messi',
+        sim: '0.5',
+        created_at: new Date('2026-01-01'),
+      };
+      const svcA = await createServiceWith({
+        ...emptyQbs(),
+        market: makeQb([
+          mkMarket({ id: 'm-b', ...common }),
+          mkMarket({ id: 'm-a', ...common }),
+        ]),
+      });
+      const svcB = await createServiceWith({
+        ...emptyQbs(),
+        market: makeQb([
+          mkMarket({ id: 'm-a', ...common }),
+          mkMarket({ id: 'm-b', ...common }),
+        ]),
+      });
+
+      const resA = await svcA.fuzzySearch({ query: 'messi', threshold: 0.1 });
+      const resB = await svcB.fuzzySearch({ query: 'messi', threshold: 0.1 });
+
+      expect(resA.data.map((d) => d.id)).toEqual(['m-a', 'm-b']);
+      expect(resA.data.map((d) => d.id)).toEqual(resB.data.map((d) => d.id));
+    });
+
+    it('merges markets, users and competitions and ranks them by match tier', async () => {
+      // user is an exact match (tier 0); market is only fuzzy (tier 2).
+      const svc = await createServiceWith({
+        ...emptyQbs(),
+        market: makeQb([
+          mkMarket({ id: 'm-fuzzy', title: 'lionel messi', sim: '0.95' }),
+        ]),
+        user: makeQb([mkUser({ id: 'u-exact', username: 'messi', sim: '0.4' })]),
+      });
+
+      const result = await svc.fuzzySearch({ query: 'messi', threshold: 0.1 });
+
+      expect(result.data.map((d) => d.id)).toEqual(['u-exact', 'm-fuzzy']);
+      expect(result.data[0].type).toBe('user');
+      expect(result.data[1].type).toBe('market');
+    });
+
+    it('caps the per-type limit at 50', async () => {
+      const qbs = emptyQbs();
+      const svc = await createServiceWith(qbs);
+
+      await svc.fuzzySearch({ query: 'messi', limit: 999 });
+
+      expect(qbs.market.take).toHaveBeenCalledWith(50);
+    });
+
+    it('throws BadRequestException for an empty/whitespace query without querying', async () => {
+      const qbs = emptyQbs();
+      const svc = await createServiceWith(qbs);
+
+      await expect(svc.fuzzySearch({ query: '   ' })).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      expect(qbs.market.getMany).not.toHaveBeenCalled();
     });
   });
 });

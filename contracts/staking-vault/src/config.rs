@@ -15,11 +15,20 @@
 //! [`StakingError::Paused`]. Funds stay in the vault and become withdrawable
 //! again as soon as the admin unpauses. Only the configured admin may pause or
 //! unpause.
+//!
+//! # Reward precision and ledger
+//! [`REWARD_PRECISION`] is the fixed-point scale of the per-share accumulator.
+//! [`record_funded`] and [`record_distributed`] maintain a running ledger so
+//! the total paid out never exceeds the total funded in.
 
-use soroban_sdk::{Env, Symbol};
+use soroban_sdk::{contracttype, Env, Symbol};
 
 use crate::errors::StakingError;
 use crate::storage_types::{Config, DataKey};
+
+/// Fixed-point scale of the reward accumulator (`acc_reward_per_share`).
+/// 1e12 gives sub-stroop precision even with a 1-unit stake against a whale.
+pub const REWARD_PRECISION: i128 = 1_000_000_000_000; // 1e12
 
 /// Upper bound for the unstake cooldown (~90 days) so a misconfiguration can
 /// never lock stakers out indefinitely.
@@ -27,6 +36,112 @@ pub const MAX_UNSTAKE_COOLDOWN: u64 = 90 * 86_400;
 
 /// Cooldown applied when the admin has never configured one.
 pub const DEFAULT_UNSTAKE_COOLDOWN: u64 = 0;
+
+// ── Reward ledger ────────────────────────────────────────────────────────────
+
+/// Running reward books: total tokens funded into the reward pool (fees and
+/// routed penalties) and total rewards paid out to stakers.
+///
+/// Invariant: `distributed <= funded`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RewardLedger {
+    pub funded: i128,
+    pub distributed: i128,
+}
+
+impl RewardLedger {
+    pub fn new() -> Self {
+        Self {
+            funded: 0,
+            distributed: 0,
+        }
+    }
+}
+
+impl Default for RewardLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RewardLedger {
+    /// Rewards funded but not yet paid out: `funded - distributed`.
+    pub fn undistributed(&self) -> Result<i128, StakingError> {
+        self.funded
+            .checked_sub(self.distributed)
+            .ok_or(StakingError::Overflow)
+    }
+
+    /// Record `amount` newly funded into the reward pool.
+    pub fn fund(&mut self, amount: i128) -> Result<(), StakingError> {
+        if amount <= 0 {
+            return Err(StakingError::InvalidAmount);
+        }
+        self.funded = self
+            .funded
+            .checked_add(amount)
+            .ok_or(StakingError::Overflow)?;
+        Ok(())
+    }
+
+    /// Record a payout of up to `owed`, capped so `distributed` never exceeds
+    /// `funded`. Returns the amount actually payable.
+    pub fn pay(&mut self, owed: i128) -> Result<i128, StakingError> {
+        if owed <= 0 {
+            return Ok(0);
+        }
+        let headroom = self.undistributed()?.max(0);
+        let payable = owed.min(headroom);
+        self.distributed = self
+            .distributed
+            .checked_add(payable)
+            .ok_or(StakingError::Overflow)?;
+        Ok(payable)
+    }
+}
+
+#[contracttype]
+#[derive(Clone)]
+enum RewardDataKey {
+    RewardLedger,
+}
+
+/// Load the reward ledger (empty if nothing has been funded yet).
+pub fn load_reward_ledger(env: &Env) -> RewardLedger {
+    env.storage()
+        .instance()
+        .get(&RewardDataKey::RewardLedger)
+        .unwrap_or_default()
+}
+
+fn save_reward_ledger(env: &Env, ledger: &RewardLedger) {
+    env.storage()
+        .instance()
+        .set(&RewardDataKey::RewardLedger, ledger);
+}
+
+/// Record `amount` funded into the reward pool.
+pub fn record_funded(env: &Env, amount: i128) -> Result<(), StakingError> {
+    let mut ledger = load_reward_ledger(env);
+    ledger.fund(amount)?;
+    save_reward_ledger(env, &ledger);
+    Ok(())
+}
+
+/// Record a reward payout of `owed`, returning the amount actually payable
+/// (capped so total distributed never exceeds total funded).
+pub fn record_distributed(env: &Env, owed: i128) -> Result<i128, StakingError> {
+    if owed <= 0 {
+        return Ok(0);
+    }
+    let mut ledger = load_reward_ledger(env);
+    let payable = ledger.pay(owed)?;
+    save_reward_ledger(env, &ledger);
+    Ok(payable)
+}
+
+// ── Admin helpers ────────────────────────────────────────────────────────────
 
 fn admin_config(env: &Env) -> Result<Config, StakingError> {
     env.storage()
@@ -108,21 +223,45 @@ pub fn set_paused(env: &Env, paused: bool) -> Result<(), StakingError> {
     env.storage().instance().set(&DataKey::Paused, &paused);
 
     let action = if paused { "paused" } else { "unpaused" };
-    env.events()
-        .publish((Symbol::new(env, "vault"), Symbol::new(env, action)), paused);
+    env.events().publish(
+        (Symbol::new(env, "vault"), Symbol::new(env, action)),
+        paused,
+    );
 
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::enforce_cooldown;
-    use crate::errors::StakingError;
+    use super::*;
+    use crate::pool;
+    use crate::storage_types::{PoolState, Position};
+    use soroban_sdk::{testutils::Address as _, Address, Env};
 
-    const AVAILABLE_AT: u64 = 1_700_000_000;
+    fn empty_pool(total_shares: i128) -> PoolState {
+        PoolState {
+            total_shares,
+            acc_reward_per_share: 0,
+            pending_rewards: 0,
+            reward_remainder: 0,
+        }
+    }
+
+    fn position(env: &Env, shares: i128) -> Position {
+        Position {
+            owner: Address::generate(env),
+            amount: shares,
+            shares,
+            unlock_at: 0,
+            reward_debt: 0,
+            unlock_requested_at: 0,
+            pending_unlock_amount: 0,
+        }
+    }
 
     #[test]
     fn cooldown_withdrawal_before_available_at_is_rejected() {
+        const AVAILABLE_AT: u64 = 1_700_000_000;
         assert_eq!(
             enforce_cooldown(AVAILABLE_AT - 1, AVAILABLE_AT),
             Err(StakingError::WithdrawalLocked)
@@ -131,7 +270,51 @@ mod tests {
 
     #[test]
     fn cooldown_withdrawal_at_or_after_available_at_succeeds() {
+        const AVAILABLE_AT: u64 = 1_700_000_000;
         assert_eq!(enforce_cooldown(AVAILABLE_AT, AVAILABLE_AT), Ok(()));
         assert_eq!(enforce_cooldown(AVAILABLE_AT + 1, AVAILABLE_AT), Ok(()));
+    }
+
+    #[test]
+    fn ledger_caps_payout_at_funded() {
+        let mut ledger = RewardLedger::new();
+        ledger.fund(100).unwrap();
+        assert_eq!(ledger.pay(60).unwrap(), 60);
+        // Only 40 left; a request for more is capped.
+        assert_eq!(ledger.pay(50).unwrap(), 40);
+        assert_eq!(ledger.pay(1).unwrap(), 0);
+        assert_eq!(ledger.distributed, ledger.funded);
+    }
+
+    #[test]
+    fn distributed_never_exceeds_funded_with_changing_shares() {
+        let env = Env::default();
+        let mut pool_state = empty_pool(0);
+        let mut a = position(&env, 0);
+        let mut b = position(&env, 0);
+        let mut ledger = RewardLedger::new();
+        let mut paid = 0_i128;
+
+        for step in 0..500_i128 {
+            let target = if step % 2 == 0 { &mut a } else { &mut b };
+            let add = 1 + (step * 31) % 17;
+            let new_shares = target.shares + add;
+            let owed = pool::settle(&pool_state, target, new_shares).unwrap();
+            paid += ledger.pay(owed).unwrap();
+            pool_state.total_shares += add;
+            let amount = 1 + (step * 13) % 11;
+            pool::distribute(&env, &mut pool_state, amount).unwrap();
+            ledger.fund(amount).unwrap();
+            assert!(ledger.distributed <= ledger.funded);
+        }
+
+        let owed_a = pool::pending(&pool_state, &a).unwrap();
+        let owed_b = pool::pending(&pool_state, &b).unwrap();
+        assert_eq!(ledger.pay(owed_a).unwrap(), owed_a);
+        assert_eq!(ledger.pay(owed_b).unwrap(), owed_b);
+        paid += owed_a + owed_b;
+        assert_eq!(paid, ledger.distributed);
+        assert!(ledger.distributed <= ledger.funded);
+        assert!(ledger.funded - ledger.distributed <= 3);
     }
 }

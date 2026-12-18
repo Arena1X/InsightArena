@@ -661,3 +661,47 @@ fn cancel_refund_rejects_full_withdrawn_zero_stake_predictor() {
     ));
 }
 
+
+// ── Cancel refund ignores configured fees and conserves escrow (#2379) ────────
+
+/// With a non-zero protocol fee and creator fee configured, cancelling a
+/// market refunds every participant their full stake (no fees are retained
+/// on cancel today) and refunds sum exactly to the escrowed amount.
+#[test]
+fn cancel_refund_with_fees_configured_conserves_escrow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, _oracle, xlm_token) = deploy(&env);
+    client.update_protocol_fee(&500_u32);
+
+    let creator = Address::generate(&env);
+    let market_id = client.create_market(&creator, &default_params(&env));
+
+    let stakes = [10_000_000_i128, 25_000_000, 40_000_000];
+    let mut predictors = std::vec::Vec::new();
+    for (i, stake) in stakes.iter().enumerate() {
+        let p = Address::generate(&env);
+        fund(&env, &xlm_token, &p, *stake);
+        let outcome = if i % 2 == 0 { symbol_short!("yes") } else { symbol_short!("no") };
+        client.submit_prediction(&p, &market_id, &outcome, stake);
+        predictors.push(p);
+    }
+
+    let token = TokenClient::new(&env, &xlm_token);
+    let escrowed: i128 = stakes.iter().sum();
+    assert_eq!(token.balance(&client.address), escrowed);
+
+    client.cancel_market(&admin, &market_id);
+
+    let mut refunded_total = 0_i128;
+    for (p, stake) in predictors.iter().zip(stakes.iter()) {
+        let refunded = client.claim_cancel_refund(p, &market_id);
+        assert_eq!(refunded, *stake);
+        assert_eq!(token.balance(p), *stake);
+        refunded_total += refunded;
+    }
+
+    assert_eq!(refunded_total, escrowed);
+    assert_eq!(token.balance(&client.address), 0);
+    assert_eq!(token.balance(&creator), 0);
+}
