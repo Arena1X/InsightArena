@@ -292,4 +292,48 @@ describe("setTheme persists to localStorage", () => {
     expect(result.current.mode).toBe("system");
     expect(getStoredMode()).toBe("system");
   });
+
+  it("keeps an explicit choice across a reload", async () => {
+    mockMatchMedia(false);
+    const first = renderHook(() => useTheme(), { wrapper });
+    await act(async () => {});
+
+    act(() => first.result.current.setTheme("dark"));
+    expect(getStoredMode()).toBe("dark");
+    first.unmount();
+
+    const second = renderHook(() => useTheme(), { wrapper });
+    await act(async () => {});
+
+    expect(second.result.current.mode).toBe("dark");
+    expect(second.result.current.theme).toBe("dark");
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. No theme flash on hydration
+// ---------------------------------------------------------------------------
+
+describe("no theme flash on hydration", () => {
+  it("applies the stored theme before the first paint", () => {
+    mockMatchMedia(true); // OS is dark
+    setStoredMode("light");
+
+    const { result } = renderHook(() => useTheme(), { wrapper });
+
+    // The class must already match the stored choice on the first commit.
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    expect(result.current.mode).toBe("light");
+  });
+
+  it("applies the system preference before the first paint when nothing is stored", () => {
+    mockMatchMedia(false); // OS is light
+
+    const { result } = renderHook(() => useTheme(), { wrapper });
+
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    expect(result.current.mode).toBe("system");
+    expect(result.current.theme).toBe("light");
+  });
 });
