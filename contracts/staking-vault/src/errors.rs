@@ -76,4 +76,17 @@ pub enum StakingError {
     /// `InvalidAmount` (which covers user staking amounts) so clients can
     /// tell apart a zero-stake call from a zero-fee-deposit call.
     DepositAmountZero = 103,
+
+    // ── Admin transfer (issue #2390) ──────────────────────────────────────────
+    /// `accept_admin` or `cancel_admin_transfer` was called but no transfer
+    /// is currently pending.
+    NoPendingAdminTransfer = 104,
+    /// `propose_admin` was called with the current admin's own address.
+    AdminTransferToSelf = 105,
+
+    // ── Lock extension (issue #2388) ──────────────────────────────────────────
+    /// `extend_lock` was called with a new duration whose `now + duration`
+    /// would not exceed the current `unlock_at` — only strict extensions are
+    /// allowed, never shortenings or same-timestamp re-locks.
+    LockExtensionShortening = 106,
 }

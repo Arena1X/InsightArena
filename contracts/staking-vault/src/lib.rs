@@ -250,6 +250,69 @@ impl StakingVault {
         Ok(())
     }
 
+    /// Extend the lock duration on an existing position in place (issue #2388).
+    ///
+    /// `new_duration` must correspond to a configured [`LockTier`] and must
+    /// result in an `unlock_at` strictly later than the current one — only
+    /// extensions are permitted, never shortenings. The share count is
+    /// recomputed immediately using the new tier's boost, so the staker's
+    /// weight in the reward pool reflects the longer commitment right away.
+    ///
+    /// Rewards accrued on the old share count are settled and paid out before
+    /// the share balance is updated, so the new boost never applies
+    /// retroactively to already-earned rewards.
+    ///
+    /// Returns the new `unlock_at` timestamp on success.
+    ///
+    /// Errors:
+    /// - [`StakingError::PositionNotFound`] — staker has no position.
+    /// - [`StakingError::InvalidLockPeriod`] — `new_duration` is not a configured tier.
+    /// - [`StakingError::LockExtensionShortening`] — would not extend the lock.
+    pub fn extend_lock(env: Env, staker: Address, new_duration: u64) -> Result<u64, StakingError> {
+        staker.require_auth();
+        require_not_paused(&env)?;
+
+        let config = get_config(&env)?;
+        let tiers = get_lock_tiers(&env);
+        let mut pool_state = get_pool_state(&env)?;
+        let mut position =
+            get_position_raw(&env, &staker).ok_or(StakingError::PositionNotFound)?;
+
+        let now = env.ledger().timestamp();
+        let (new_unlock_at, new_shares) = lock::extend_lock(
+            &tiers,
+            position.amount,
+            position.unlock_at,
+            now,
+            new_duration,
+        )?;
+
+        // Settle rewards accrued on the old share balance before rebasing.
+        let old_shares = position.shares;
+        let owed = pool::settle(&pool_state, &mut position, new_shares)?;
+        let owed = config::record_distributed(&env, owed)?;
+
+        // Adjust pool total: replace old_shares with new_shares.
+        pool_state.total_shares = pool_state
+            .total_shares
+            .checked_sub(old_shares)
+            .ok_or(StakingError::Overflow)?
+            .checked_add(new_shares)
+            .ok_or(StakingError::Overflow)?;
+
+        position.unlock_at = new_unlock_at;
+
+        set_position(&env, &staker, &position);
+        set_pool_state(&env, &pool_state);
+
+        if owed > 0 {
+            let token_client = TokenClient::new(&env, &config.token);
+            token_client.transfer(&env.current_contract_address(), &staker, &owed);
+        }
+
+        Ok(new_unlock_at)
+    }
+
     /// Request to unlock `amount` once the lock period has elapsed.
     /// This starts the unbonding cooldown. It does not transfer tokens.
     pub fn request_unlock(env: Env, staker: Address, amount: i128) -> Result<(), StakingError> {
@@ -649,6 +712,42 @@ impl StakingVault {
     pub fn set_unstake_cooldown(env: Env, cooldown: u64) -> Result<(), StakingError> {
         config::set_unstake_cooldown(&env, cooldown)
     }
+
+    // ── Two-step admin transfer (issue #2390) ───────────────────────────────────
+
+    /// Propose a new admin (step 1 of 2).  The current admin must authorise.
+    ///
+    /// The proposed address is stored as a pending entry and has NO privileges
+    /// until it calls `accept_admin`.  Calling this again while a transfer is
+    /// pending overwrites the previous candidate.  Proposing the current admin
+    /// as the new admin is rejected with `AdminTransferToSelf`.
+    /// Emits `("admin", "transfer_proposed")` with `(old_admin, new_admin)`.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), StakingError> {
+        config::propose_admin(&env, new_admin)
+    }
+
+    /// Accept a pending admin transfer (step 2 of 2).  The *pending* admin
+    /// must authorise this call — not the current admin, not an arbitrary caller.
+    ///
+    /// On success the pending entry is cleared and the caller becomes the new
+    /// admin immediately.  The old admin loses all privileges at this point.
+    /// Emits `("admin", "transfer_accepted")` with `(old_admin, new_admin)`.
+    pub fn accept_admin(env: Env) -> Result<(), StakingError> {
+        config::accept_admin(&env)
+    }
+
+    /// Cancel a pending admin transfer.  The *current* admin must authorise.
+    ///
+    /// Reverts with `NoPendingAdminTransfer` when nothing is pending.
+    /// Emits `("admin", "transfer_cancelled")` with the current admin's address.
+    pub fn cancel_admin_transfer(env: Env) -> Result<(), StakingError> {
+        config::cancel_admin_transfer(&env)
+    }
+
+    /// Return the pending (proposed but not yet accepted) admin, or `None`.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        config::get_pending_admin(&env)
+    }
 }
 
 // ── Tests (issues #2035 and #2039) ───────────────────────────────────────────
@@ -839,10 +938,13 @@ mod error_taxonomy_tests {
 
     #[test]
     fn new_error_codes_are_unique_and_above_previous_maximum() {
-        // Previous maximum was 102 (InvalidInput). New codes must be > 102
-        // and must not duplicate any existing code.
+        // Codes from #2391: previous maximum was 102 (InvalidInput).
         assert_eq!(StakingError::NoUnstakeRequest as u32, 36);
         assert_eq!(StakingError::DepositAmountZero as u32, 103);
+
+        // Codes from #2390: appended after #2391's maximum of 103.
+        assert_eq!(StakingError::NoPendingAdminTransfer as u32, 104);
+        assert_eq!(StakingError::AdminTransferToSelf as u32, 105);
 
         // Distinctness: each new code is different from every pre-existing one.
         let existing: std::vec::Vec<u32> = std::vec![
@@ -859,10 +961,32 @@ mod error_taxonomy_tests {
                 code,
                 "DepositAmountZero collides with existing code {code}"
             );
+            assert_ne!(
+                StakingError::NoPendingAdminTransfer as u32,
+                code,
+                "NoPendingAdminTransfer collides with existing code {code}"
+            );
+            assert_ne!(
+                StakingError::AdminTransferToSelf as u32,
+                code,
+                "AdminTransferToSelf collides with existing code {code}"
+            );
         }
-        // The two new codes are distinct from each other.
+        // All four new codes are mutually distinct.
         assert_ne!(
             StakingError::NoUnstakeRequest as u32,
+            StakingError::DepositAmountZero as u32
+        );
+        assert_ne!(
+            StakingError::NoPendingAdminTransfer as u32,
+            StakingError::AdminTransferToSelf as u32
+        );
+        assert_ne!(
+            StakingError::NoPendingAdminTransfer as u32,
+            StakingError::NoUnstakeRequest as u32
+        );
+        assert_ne!(
+            StakingError::NoPendingAdminTransfer as u32,
             StakingError::DepositAmountZero as u32
         );
     }

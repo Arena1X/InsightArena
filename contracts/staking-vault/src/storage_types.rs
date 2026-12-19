@@ -120,6 +120,8 @@ pub enum DataKey {
     UnstakeCooldown,
     /// Per-staker pending [`UnstakeRequest`] (issue #2198).
     UnstakeRequest(Address),
+    /// Proposed next admin waiting to call `accept_admin` (issue #2390).
+    PendingAdmin,
 }
 
 /// Extend the TTL of a staker's `Position` entry so it never expires while
