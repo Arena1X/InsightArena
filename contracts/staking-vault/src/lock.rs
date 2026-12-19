@@ -118,9 +118,43 @@ pub fn calculate_penalty(amount: i128, penalty_bps: u32) -> Result<i128, Staking
         .ok_or(StakingError::Overflow)
 }
 
+/// Extend an existing lock in place (issue #2388).
+///
+/// # Rules
+/// 1. `new_duration` must map to a configured tier; otherwise returns
+///    [`StakingError::InvalidLockPeriod`].
+/// 2. The resulting `unlock_at` (`now + new_duration`) must be strictly
+///    greater than `current_unlock_at`; otherwise returns
+///    [`StakingError::LockExtensionShortening`].
+/// 3. Shares are recomputed from scratch using the new tier's boost so the
+///    multiplier reflects the longer commitment immediately.
+///
+/// Returns `(new_unlock_at, new_shares)` on success.
+pub fn extend_lock(
+    tiers: &Vec<LockTier>,
+    amount: i128,
+    current_unlock_at: u64,
+    now: u64,
+    new_duration: u64,
+) -> Result<(u64, i128), StakingError> {
+    let tier = tier_for(tiers, new_duration)?;
+
+    let new_unlock_at = now
+        .checked_add(new_duration)
+        .ok_or(StakingError::Overflow)?;
+
+    if new_unlock_at <= current_unlock_at {
+        return Err(StakingError::LockExtensionShortening);
+    }
+
+    let new_shares = boosted_shares(amount, tier.boost_bps)?;
+
+    Ok((new_unlock_at, new_shares))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::enforce_lock_period;
+    use super::*;
     use crate::errors::StakingError;
 
     const UNLOCK_AT: u64 = 1_700_000_000;
@@ -138,7 +172,67 @@ mod tests {
 
     #[test]
     fn withdrawal_exactly_at_unlock_time_is_allowed() {
-        // Documented rule: the unlock timestamp itself is withdrawable.
         assert_eq!(enforce_lock_period(UNLOCK_AT, UNLOCK_AT), Ok(()));
+    }
+
+    // ── extend_lock unit tests (issue #2388) ──────────────────────────────────
+
+    fn make_tiers(env: &soroban_sdk::Env) -> soroban_sdk::Vec<LockTier> {
+        let mut v = soroban_sdk::Vec::new(env);
+        v.push_back(LockTier { duration: 30 * 86_400,  boost_bps: 10_000 });
+        v.push_back(LockTier { duration: 90 * 86_400,  boost_bps: 15_000 });
+        v.push_back(LockTier { duration: 365 * 86_400, boost_bps: 20_000 });
+        v
+    }
+
+    /// An active lock can be extended to a later-expiring tier.
+    #[test]
+    fn extend_lock_to_later_duration_succeeds() {
+        let env = soroban_sdk::Env::default();
+        let tiers = make_tiers(&env);
+
+        let now: u64 = 1_000;
+        let current_unlock_at: u64 = 30 * 86_400;
+
+        let (new_unlock_at, new_shares) =
+            extend_lock(&tiers, 1_000, current_unlock_at, now, 90 * 86_400).unwrap();
+
+        assert_eq!(new_unlock_at, now + 90 * 86_400);
+        assert_eq!(new_shares, 1_500); // 1.5x
+    }
+
+    /// Attempting to shorten a lock is rejected.
+    #[test]
+    fn extend_lock_shortening_is_rejected() {
+        let env = soroban_sdk::Env::default();
+        let tiers = make_tiers(&env);
+
+        let now: u64 = 1_000;
+        let current_unlock_at: u64 = now + 90 * 86_400;
+
+        let result = extend_lock(&tiers, 1_000, current_unlock_at, now, 30 * 86_400);
+        assert_eq!(result, Err(StakingError::LockExtensionShortening));
+    }
+
+    /// The multiplier updates correctly when extending to a higher-boost tier.
+    #[test]
+    fn extend_lock_multiplier_updates_to_new_tier() {
+        let env = soroban_sdk::Env::default();
+        let tiers = make_tiers(&env);
+
+        let (_, new_shares) =
+            extend_lock(&tiers, 2_000, 30 * 86_400, 0, 365 * 86_400).unwrap();
+
+        assert_eq!(new_shares, 4_000); // 2.0x
+    }
+
+    /// An unknown duration is rejected.
+    #[test]
+    fn extend_lock_unknown_duration_rejected() {
+        let env = soroban_sdk::Env::default();
+        let tiers = make_tiers(&env);
+
+        let result = extend_lock(&tiers, 1_000, 0, 0, 42 * 86_400);
+        assert_eq!(result, Err(StakingError::InvalidLockPeriod));
     }
 }
