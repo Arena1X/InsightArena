@@ -649,6 +649,42 @@ impl StakingVault {
     pub fn set_unstake_cooldown(env: Env, cooldown: u64) -> Result<(), StakingError> {
         config::set_unstake_cooldown(&env, cooldown)
     }
+
+    // ── Two-step admin transfer (issue #2390) ───────────────────────────────────
+
+    /// Propose a new admin (step 1 of 2).  The current admin must authorise.
+    ///
+    /// The proposed address is stored as a pending entry and has NO privileges
+    /// until it calls `accept_admin`.  Calling this again while a transfer is
+    /// pending overwrites the previous candidate.  Proposing the current admin
+    /// as the new admin is rejected with `AdminTransferToSelf`.
+    /// Emits `("admin", "transfer_proposed")` with `(old_admin, new_admin)`.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), StakingError> {
+        config::propose_admin(&env, new_admin)
+    }
+
+    /// Accept a pending admin transfer (step 2 of 2).  The *pending* admin
+    /// must authorise this call — not the current admin, not an arbitrary caller.
+    ///
+    /// On success the pending entry is cleared and the caller becomes the new
+    /// admin immediately.  The old admin loses all privileges at this point.
+    /// Emits `("admin", "transfer_accepted")` with `(old_admin, new_admin)`.
+    pub fn accept_admin(env: Env) -> Result<(), StakingError> {
+        config::accept_admin(&env)
+    }
+
+    /// Cancel a pending admin transfer.  The *current* admin must authorise.
+    ///
+    /// Reverts with `NoPendingAdminTransfer` when nothing is pending.
+    /// Emits `("admin", "transfer_cancelled")` with the current admin's address.
+    pub fn cancel_admin_transfer(env: Env) -> Result<(), StakingError> {
+        config::cancel_admin_transfer(&env)
+    }
+
+    /// Return the pending (proposed but not yet accepted) admin, or `None`.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        config::get_pending_admin(&env)
+    }
 }
 
 // ── Tests (issues #2035 and #2039) ───────────────────────────────────────────
@@ -839,10 +875,13 @@ mod error_taxonomy_tests {
 
     #[test]
     fn new_error_codes_are_unique_and_above_previous_maximum() {
-        // Previous maximum was 102 (InvalidInput). New codes must be > 102
-        // and must not duplicate any existing code.
+        // Codes from #2391: previous maximum was 102 (InvalidInput).
         assert_eq!(StakingError::NoUnstakeRequest as u32, 36);
         assert_eq!(StakingError::DepositAmountZero as u32, 103);
+
+        // Codes from #2390: appended after #2391's maximum of 103.
+        assert_eq!(StakingError::NoPendingAdminTransfer as u32, 104);
+        assert_eq!(StakingError::AdminTransferToSelf as u32, 105);
 
         // Distinctness: each new code is different from every pre-existing one.
         let existing: std::vec::Vec<u32> = std::vec![
@@ -859,10 +898,32 @@ mod error_taxonomy_tests {
                 code,
                 "DepositAmountZero collides with existing code {code}"
             );
+            assert_ne!(
+                StakingError::NoPendingAdminTransfer as u32,
+                code,
+                "NoPendingAdminTransfer collides with existing code {code}"
+            );
+            assert_ne!(
+                StakingError::AdminTransferToSelf as u32,
+                code,
+                "AdminTransferToSelf collides with existing code {code}"
+            );
         }
-        // The two new codes are distinct from each other.
+        // All four new codes are mutually distinct.
         assert_ne!(
             StakingError::NoUnstakeRequest as u32,
+            StakingError::DepositAmountZero as u32
+        );
+        assert_ne!(
+            StakingError::NoPendingAdminTransfer as u32,
+            StakingError::AdminTransferToSelf as u32
+        );
+        assert_ne!(
+            StakingError::NoPendingAdminTransfer as u32,
+            StakingError::NoUnstakeRequest as u32
+        );
+        assert_ne!(
+            StakingError::NoPendingAdminTransfer as u32,
             StakingError::DepositAmountZero as u32
         );
     }

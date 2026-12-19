@@ -215,6 +215,105 @@ pub fn require_not_paused(env: &Env) -> Result<(), StakingError> {
     Ok(())
 }
 
+// ── Two-step admin transfer (issue #2390) ────────────────────────────────────
+
+/// Return the pending (proposed but not yet accepted) admin, if any.
+pub fn get_pending_admin(env: &Env) -> Option<soroban_sdk::Address> {
+    env.storage()
+        .instance()
+        .get::<DataKey, soroban_sdk::Address>(&DataKey::PendingAdmin)
+}
+
+/// Propose a new admin.  The current admin must authorise this call.
+///
+/// The proposed address is stored as a pending entry and has NO privileges
+/// until it calls [`accept_admin`].  Calling this again while a transfer is
+/// pending silently overwrites the previous candidate.
+///
+/// # Errors
+/// - [`StakingError::NotInitialized`] — vault not yet initialised.
+/// - [`StakingError::AdminTransferToSelf`] — `new_admin` equals the current admin.
+pub fn propose_admin(env: &Env, new_admin: soroban_sdk::Address) -> Result<(), StakingError> {
+    let config = admin_config(env)?;
+    config.admin.require_auth();
+
+    if new_admin == config.admin {
+        return Err(StakingError::AdminTransferToSelf);
+    }
+
+    env.storage()
+        .instance()
+        .set(&DataKey::PendingAdmin, &new_admin);
+
+    env.events().publish(
+        (
+            Symbol::new(env, "admin"),
+            Symbol::new(env, "transfer_proposed"),
+        ),
+        (config.admin, new_admin),
+    );
+
+    Ok(())
+}
+
+/// Accept a pending admin transfer.  The *pending* admin must authorise this call.
+///
+/// On success the pending entry is cleared and the caller becomes the new admin
+/// immediately.  The old admin loses all privileges.
+///
+/// # Errors
+/// - [`StakingError::NoPendingAdminTransfer`] — no transfer is pending.
+pub fn accept_admin(env: &Env) -> Result<(), StakingError> {
+    let pending = get_pending_admin(env).ok_or(StakingError::NoPendingAdminTransfer)?;
+
+    // The PENDING address must sign — not the current admin, not the caller.
+    pending.require_auth();
+
+    // Update the config atomically.
+    let mut config = admin_config(env)?;
+    let old_admin = config.admin.clone();
+    config.admin = pending.clone();
+    env.storage().instance().set(&DataKey::Config, &config);
+
+    // Clear the pending entry.
+    env.storage().instance().remove(&DataKey::PendingAdmin);
+
+    env.events().publish(
+        (
+            Symbol::new(env, "admin"),
+            Symbol::new(env, "transfer_accepted"),
+        ),
+        (old_admin, pending),
+    );
+
+    Ok(())
+}
+
+/// Cancel a pending admin transfer.  The *current* admin must authorise this call.
+///
+/// # Errors
+/// - [`StakingError::NoPendingAdminTransfer`] — no transfer is pending.
+pub fn cancel_admin_transfer(env: &Env) -> Result<(), StakingError> {
+    // Confirm a transfer exists before authorising to avoid leaking whether a
+    // transfer is pending to an unauthenticated caller.  Auth then cancel.
+    let _pending = get_pending_admin(env).ok_or(StakingError::NoPendingAdminTransfer)?;
+
+    let config = admin_config(env)?;
+    config.admin.require_auth();
+
+    env.storage().instance().remove(&DataKey::PendingAdmin);
+
+    env.events().publish(
+        (
+            Symbol::new(env, "admin"),
+            Symbol::new(env, "transfer_cancelled"),
+        ),
+        config.admin,
+    );
+
+    Ok(())
+}
+
 /// Set the pause flag. Admin only. The admin must authorize before the flag
 /// is written, so a non-admin caller leaves it unchanged.
 pub fn set_paused(env: &Env, paused: bool) -> Result<(), StakingError> {
