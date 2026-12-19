@@ -48,18 +48,30 @@ use crate::token::TokenHelper;
 /// 7. Caller can lock the required finalization bond ([`EventError::BondRequired`]).
 ///
 /// # Payout
-/// The leaderboard ([`leaderboard::get_event_leaderboard`]) is fully
-/// deterministic (points → earliest prediction → address), so
-/// there are **no shared ranks**: every participant has a distinct rank and
-/// therefore a distinct (possibly zero) payout. There is intentionally no
-/// "split the rank" logic here — determinism is handled upstream.
+/// The leaderboard ([`leaderboard::get_event_leaderboard`]) ranks participants
+/// by `total_points` descending, with earliest-submission and address as
+/// deterministic tiebreakers. When two or more consecutive participants share
+/// the same `total_points` they form a **tie group**: the prize shares for all
+/// reward ranks they span are pooled and divided evenly.
+///
+/// **Tie-splitting rules (issue #2394)**:
+/// - Consecutive leaderboard entries with equal `total_points` are treated as
+///   tied winners and form a group of size `g`.
+/// - The reward-distribution percentages for all `g` ranks in the group are
+///   summed: `sum_percent = Σ reward_distribution[i..i+g]`.
+/// - The combined pool amount is `pool = prize_pool * sum_percent / 100`.
+/// - Each tied winner receives `pool / g` (integer division).
+/// - The remainder `pool % g` is distributed one stroop at a time to the
+///   first `pool % g` winners in the group (ordered by their existing
+///   deterministic leaderboard rank — earliest-submission then address).
+/// - This guarantees `Σ individual_amounts == pool` and that the split is
+///   fully deterministic.
 ///
 /// For each paid rank `i` in `0..n.min(leaderboard.len())` (where
-/// `n = reward_distribution.len()`):
-/// `amount = prize_pool * reward_distribution[i] / 100`. Rather than
-/// transferring this amount immediately, a [`PrizeAllocation`] is recorded
-/// under [`DataKey::PrizeAllocation`] for `leaderboard[i].user` — the winner
-/// must call [`claim_prize`] to receive it. This is what enables
+/// `n = reward_distribution.len()`): rather than transferring this amount
+/// immediately, a [`PrizeAllocation`] is recorded under
+/// [`DataKey::PrizeAllocation`] for `leaderboard[i].user` — the winner must
+/// call [`claim_prize`] to receive it. This is what enables
 /// [`clawback_unclaimed`] to reclaim allocations nobody ever claims.
 ///
 /// Any leftover — the unallocated percentage when there are fewer participants
@@ -170,27 +182,73 @@ pub fn finalize_event(
     let mut payouts: Vec<(Address, i128)> = Vec::new(env);
     let mut total_distributed: i128 = 0;
 
-    for i in 0..paid_ranks {
-        let percent = event.reward_distribution.get(i).unwrap();
-        let entry = leaderboard.get(i).unwrap();
-        let amount = prize_pool * percent as i128 / 100;
+    // Tie-aware payout loop (#2394).
+    //
+    // Walk the leaderboard in rank order. At each position `i` look ahead to
+    // find the full extent of the tie group — all consecutive entries that
+    // share the same `total_points` value. Pool the reward-distribution
+    // percentages for every rank the group occupies (capped at `paid_ranks`),
+    // compute the combined prize, divide it evenly, and give the integer
+    // remainder one stroop at a time to the first members of the group (by
+    // their deterministic leaderboard order: points → earliest-submission →
+    // address). This guarantees Σ individual amounts == pool for every group.
+    let mut i: u32 = 0;
+    while i < paid_ranks {
+        let anchor = leaderboard.get(i).unwrap();
 
-        // Skip zero-value allocations (nothing to claim), but still record
-        // the rank so the snapshot reflects every paid position.
-        if amount > 0 {
-            storage::set_prize_allocation(
-                env,
-                &PrizeAllocation {
-                    winner: entry.user.clone(),
-                    event_id,
-                    amount,
-                    claimed: false,
-                },
-            );
-            total_distributed += amount;
+        // Find the end of the tie group: all consecutive entries with the
+        // same total_points as `anchor`.
+        let mut group_end = i + 1;
+        while group_end < paid_ranks {
+            let next = leaderboard.get(group_end).unwrap();
+            if next.total_points != anchor.total_points {
+                break;
+            }
+            group_end += 1;
+        }
+        // `group_end` is the exclusive upper bound; group size in paid ranks.
+        let group_size = (group_end - i) as i128;
+
+        // Pool the reward-distribution percentages for all ranks in the group.
+        let mut sum_percent: i128 = 0;
+        for k in i..group_end {
+            sum_percent += event.reward_distribution.get(k).unwrap() as i128;
         }
 
-        payouts.push_back((entry.user.clone(), amount));
+        // Combined prize pool for this tie group.
+        let pool_amount: i128 = prize_pool * sum_percent / 100;
+
+        // Each tied winner's base share (integer division).
+        let base_share: i128 = pool_amount / group_size;
+
+        // Remainder distributed one stroop at a time to the first `remainder`
+        // members of the group (deterministic: leaderboard order).
+        let remainder: i128 = pool_amount % group_size;
+
+        for k in i..group_end {
+            let entry = leaderboard.get(k).unwrap();
+            let extra: i128 = if ((k - i) as i128) < remainder { 1 } else { 0 };
+            let amount = base_share + extra;
+
+            // Skip zero-value allocations (nothing to claim), but still record
+            // the rank so the snapshot reflects every paid position.
+            if amount > 0 {
+                storage::set_prize_allocation(
+                    env,
+                    &PrizeAllocation {
+                        winner: entry.user.clone(),
+                        event_id,
+                        amount,
+                        claimed: false,
+                    },
+                );
+                total_distributed += amount;
+            }
+
+            payouts.push_back((entry.user.clone(), amount));
+        }
+
+        i = group_end;
     }
 
     // The unallocated percentage + integer-division dust goes to the creator

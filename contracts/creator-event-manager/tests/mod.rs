@@ -1,6 +1,7 @@
 mod admin_tests;
 mod data_structures_test;
 mod event_tests;
+mod finalize_tests;
 mod get_match_predictions_tests;
 mod invite_tests;
 mod match_tests;

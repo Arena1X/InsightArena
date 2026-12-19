@@ -1029,6 +1029,194 @@ fn test_unchallenged_finalization_returns_bond_after_window() {
     assert!(!settled.challenged);
 }
 
+// ---------------------------------------------------------------------------
+// Tied winners — prize splitting (#2394)
+// ---------------------------------------------------------------------------
+
+/// Two participants score the same points on the same match.
+/// With a 60/40 distribution and a 1_000_000 prize pool:
+///   - no tie: winner gets 600_000, runner-up gets 400_000
+///   - with a tie the two slots pool to 1_000_000, each gets 500_000.
+#[test]
+fn test_tied_winners_split_prize_evenly() {
+    let (env, client, contract_id, creator, ai_agent, xlm_token) = setup();
+
+    // 60/40 split across two ranks.
+    let dist = reward_dist(&env, &[60, 40]);
+    let (event_id, invite_code, match_ids) = create_funded_event(
+        &env,
+        &contract_id,
+        &client,
+        &creator,
+        &xlm_token,
+        PRIZE,          // 10_000_000
+        dist,
+        1,
+    );
+
+    // Both participants join and predict the exact same correct scoreline →
+    // equal total_points → they form a tie group at ranks 1 and 2.
+    let winner_a = Address::generate(&env);
+    let winner_b = Address::generate(&env);
+    client.join_event(&winner_a, &invite_code);
+    client.join_event(&winner_b, &invite_code);
+    // Predict 1-0 (TeamA wins, exact score → 4 points each).
+    client.submit_prediction(&winner_a, &match_ids.get(0).unwrap(), &1u32, &0u32);
+    client.submit_prediction(&winner_b, &match_ids.get(0).unwrap(), &1u32, &0u32);
+
+    // Advance past event end and submit the matching result.
+    env.ledger().set_timestamp(env.ledger().timestamp() + 7300);
+    submit_result(&client, &ai_agent, match_ids.get(0).unwrap(), MatchResult::TeamA);
+
+    let finalizer = Address::generate(&env);
+    fund_finalizer_bond(&env, &xlm_token, &finalizer);
+    let payouts = client.finalize_event(&finalizer, &event_id);
+
+    // Pooled amount: 10_000_000 * (60+40) / 100 = 10_000_000.
+    // Split evenly: each gets 5_000_000.
+    assert_eq!(payouts.len(), 2);
+    let a0 = payouts.get(0).unwrap().1;
+    let a1 = payouts.get(1).unwrap().1;
+    // Both shares must be equal.
+    assert_eq!(a0, a1);
+    // Each winner gets exactly half.
+    let expected_each = PRIZE / 2;
+    assert_eq!(a0, expected_each);
+    assert_eq!(a1, expected_each);
+}
+
+/// When the pool doesn't divide evenly among tied winners the remainder must
+/// be allocated one stroop at a time to the first members of the group (by
+/// their deterministic leaderboard order: points → earliest-submission → address).
+///
+/// Three-way tie with a 10_000_001-stroop prize pool and a [60, 30, 10]
+/// distribution:
+///   - Pooled: 10_000_001 * 100 / 100 = 10_000_001 stroops.
+///   - base_share: 10_000_001 / 3 = 3_333_333.
+///   - remainder:  10_000_001 % 3 = 2  → first two get +1 stroop each.
+///   - Expected: [3_333_334, 3_333_334, 3_333_333].
+///   - Sum:        10_000_001 == prize pool ✓
+#[test]
+fn test_tied_winners_remainder_allocated_deterministically() {
+    const ODD_PRIZE: i128 = 10_000_001;
+
+    let (env, client, contract_id, _creator, ai_agent, xlm_token) = setup();
+
+    let dist = reward_dist(&env, &[60, 30, 10]);
+    let creator = Address::generate(&env);
+    let (event_id, invite_code, match_ids) = create_funded_event(
+        &env,
+        &contract_id,
+        &client,
+        &creator,
+        &xlm_token,
+        ODD_PRIZE,
+        dist,
+        1,
+    );
+
+    let winner_a = Address::generate(&env);
+    let winner_b = Address::generate(&env);
+    let winner_c = Address::generate(&env);
+    client.join_event(&winner_a, &invite_code);
+    client.join_event(&winner_b, &invite_code);
+    client.join_event(&winner_c, &invite_code);
+    // All three predict the same correct scoreline → equal points → 3-way tie.
+    client.submit_prediction(&winner_a, &match_ids.get(0).unwrap(), &1u32, &0u32);
+    client.submit_prediction(&winner_b, &match_ids.get(0).unwrap(), &1u32, &0u32);
+    client.submit_prediction(&winner_c, &match_ids.get(0).unwrap(), &1u32, &0u32);
+
+    env.ledger().set_timestamp(env.ledger().timestamp() + 7300);
+    submit_result(&client, &ai_agent, match_ids.get(0).unwrap(), MatchResult::TeamA);
+
+    let finalizer = Address::generate(&env);
+    fund_finalizer_bond(&env, &xlm_token, &finalizer);
+    let payouts = client.finalize_event(&finalizer, &event_id);
+
+    assert_eq!(payouts.len(), 3);
+
+    let a0 = payouts.get(0).unwrap().1;
+    let a1 = payouts.get(1).unwrap().1;
+    let a2 = payouts.get(2).unwrap().1;
+
+    // Exactly two winners receive the extra stroop.
+    let remainder = ODD_PRIZE % 3;
+    assert_eq!(remainder, 2);
+    // First two in leaderboard order each get base_share + 1.
+    assert_eq!(a0, ODD_PRIZE / 3 + 1);
+    assert_eq!(a1, ODD_PRIZE / 3 + 1);
+    // Third gets exactly base_share.
+    assert_eq!(a2, ODD_PRIZE / 3);
+    // The allocation is deterministic — same run, same addresses, same result.
+    // Verify the distribution is decreasing-then-equal (not random).
+    assert!(a0 >= a1);
+    assert!(a1 > a2);
+}
+
+/// Total payouts must equal the prize pool regardless of tie-group size,
+/// remainder distribution, or the number of unoccupied reward ranks.
+///
+/// Uses a 5-rank distribution with only 3 tied participants, verifying that:
+///   - the 3 filled ranks pool and split correctly,
+///   - the 2 unused ranks' percentages flow to the creator,
+///   - Σ winner amounts + creator refund == prize_pool.
+#[test]
+fn test_total_payouts_equal_prize_pool() {
+    let (env, client, contract_id, _creator, ai_agent, xlm_token) = setup();
+
+    // 5-rank distribution totalling 100%.
+    let dist = reward_dist(&env, &[40, 30, 20, 5, 5]);
+    let creator = Address::generate(&env);
+    let (event_id, invite_code, match_ids) = create_funded_event(
+        &env,
+        &contract_id,
+        &client,
+        &creator,
+        &xlm_token,
+        PRIZE,          // 10_000_000
+        dist,
+        1,
+    );
+
+    // Only 3 participants, all tied at the same score → they pool ranks 1-3
+    // (40+30+20 = 90%) and ranks 4-5 (10%) refund to the creator.
+    let winner_a = Address::generate(&env);
+    let winner_b = Address::generate(&env);
+    let winner_c = Address::generate(&env);
+    client.join_event(&winner_a, &invite_code);
+    client.join_event(&winner_b, &invite_code);
+    client.join_event(&winner_c, &invite_code);
+    client.submit_prediction(&winner_a, &match_ids.get(0).unwrap(), &1u32, &0u32);
+    client.submit_prediction(&winner_b, &match_ids.get(0).unwrap(), &1u32, &0u32);
+    client.submit_prediction(&winner_c, &match_ids.get(0).unwrap(), &1u32, &0u32);
+
+    env.ledger().set_timestamp(env.ledger().timestamp() + 7300);
+    submit_result(&client, &ai_agent, match_ids.get(0).unwrap(), MatchResult::TeamA);
+
+    let creator_before = balance(&env, &xlm_token, &creator);
+
+    let finalizer = Address::generate(&env);
+    fund_finalizer_bond(&env, &xlm_token, &finalizer);
+    let payouts = client.finalize_event(&finalizer, &event_id);
+
+    // Three payout entries for the three tied winners.
+    assert_eq!(payouts.len(), 3);
+
+    let total_winner_alloc: i128 = {
+        let mut sum: i128 = 0;
+        for (_, a) in payouts.iter() {
+            sum += a;
+        }
+        sum
+    };
+
+    // Creator received the remaining 10% immediately (ranks 4-5 unused).
+    let creator_gain = balance(&env, &xlm_token, &creator) - creator_before;
+
+    // Conservation: winner allocations + creator refund == prize pool.
+    assert_eq!(total_winner_alloc + creator_gain, PRIZE);
+}
+
 #[test]
 #[should_panic(expected = "bond_already_settled")]
 fn test_returned_finalization_bond_cannot_be_settled_twice() {
