@@ -250,6 +250,69 @@ impl StakingVault {
         Ok(())
     }
 
+    /// Extend the lock duration on an existing position in place (issue #2388).
+    ///
+    /// `new_duration` must correspond to a configured [`LockTier`] and must
+    /// result in an `unlock_at` strictly later than the current one — only
+    /// extensions are permitted, never shortenings. The share count is
+    /// recomputed immediately using the new tier's boost, so the staker's
+    /// weight in the reward pool reflects the longer commitment right away.
+    ///
+    /// Rewards accrued on the old share count are settled and paid out before
+    /// the share balance is updated, so the new boost never applies
+    /// retroactively to already-earned rewards.
+    ///
+    /// Returns the new `unlock_at` timestamp on success.
+    ///
+    /// Errors:
+    /// - [`StakingError::PositionNotFound`] — staker has no position.
+    /// - [`StakingError::InvalidLockPeriod`] — `new_duration` is not a configured tier.
+    /// - [`StakingError::LockExtensionShortening`] — would not extend the lock.
+    pub fn extend_lock(env: Env, staker: Address, new_duration: u64) -> Result<u64, StakingError> {
+        staker.require_auth();
+        require_not_paused(&env)?;
+
+        let config = get_config(&env)?;
+        let tiers = get_lock_tiers(&env);
+        let mut pool_state = get_pool_state(&env)?;
+        let mut position =
+            get_position_raw(&env, &staker).ok_or(StakingError::PositionNotFound)?;
+
+        let now = env.ledger().timestamp();
+        let (new_unlock_at, new_shares) = lock::extend_lock(
+            &tiers,
+            position.amount,
+            position.unlock_at,
+            now,
+            new_duration,
+        )?;
+
+        // Settle rewards accrued on the old share balance before rebasing.
+        let old_shares = position.shares;
+        let owed = pool::settle(&pool_state, &mut position, new_shares)?;
+        let owed = config::record_distributed(&env, owed)?;
+
+        // Adjust pool total: replace old_shares with new_shares.
+        pool_state.total_shares = pool_state
+            .total_shares
+            .checked_sub(old_shares)
+            .ok_or(StakingError::Overflow)?
+            .checked_add(new_shares)
+            .ok_or(StakingError::Overflow)?;
+
+        position.unlock_at = new_unlock_at;
+
+        set_position(&env, &staker, &position);
+        set_pool_state(&env, &pool_state);
+
+        if owed > 0 {
+            let token_client = TokenClient::new(&env, &config.token);
+            token_client.transfer(&env.current_contract_address(), &staker, &owed);
+        }
+
+        Ok(new_unlock_at)
+    }
+
     /// Request to unlock `amount` once the lock period has elapsed.
     /// This starts the unbonding cooldown. It does not transfer tokens.
     pub fn request_unlock(env: Env, staker: Address, amount: i128) -> Result<(), StakingError> {

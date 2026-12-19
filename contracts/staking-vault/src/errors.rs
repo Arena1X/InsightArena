@@ -83,4 +83,10 @@ pub enum StakingError {
     NoPendingAdminTransfer = 104,
     /// `propose_admin` was called with the current admin's own address.
     AdminTransferToSelf = 105,
+
+    // ── Lock extension (issue #2388) ──────────────────────────────────────────
+    /// `extend_lock` was called with a new duration whose `now + duration`
+    /// would not exceed the current `unlock_at` — only strict extensions are
+    /// allowed, never shortenings or same-timestamp re-locks.
+    LockExtensionShortening = 106,
 }
