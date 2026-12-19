@@ -76,4 +76,11 @@ pub enum StakingError {
     /// `InvalidAmount` (which covers user staking amounts) so clients can
     /// tell apart a zero-stake call from a zero-fee-deposit call.
     DepositAmountZero = 103,
+
+    // ── Admin transfer (issue #2390) ──────────────────────────────────────────
+    /// `accept_admin` or `cancel_admin_transfer` was called but no transfer
+    /// is currently pending.
+    NoPendingAdminTransfer = 104,
+    /// `propose_admin` was called with the current admin's own address.
+    AdminTransferToSelf = 105,
 }
