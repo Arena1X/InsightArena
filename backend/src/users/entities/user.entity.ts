@@ -11,6 +11,7 @@ import {
 } from 'typeorm';
 import { IsString, IsOptional, IsNumber, Min, IsIn } from 'class-validator';
 import { UserPreferences } from './user-preferences.entity';
+import type { ProfileVisibilitySettings } from '../profile-visibility';
 
 @Entity('users')
 export class User {
@@ -84,6 +85,10 @@ export class User {
   @IsOptional()
   @IsString()
   banned_by: string | null;
+
+  /** The user's per-field privacy choices; unset fields use the defaults. */
+  @Column({ type: 'jsonb', default: () => "'{}'" })
+  profile_visibility: Partial<ProfileVisibilitySettings>;
 
   @OneToOne(() => UserPreferences, { cascade: true, onDelete: 'CASCADE' })
   @JoinColumn({ name: 'preferences_id' })

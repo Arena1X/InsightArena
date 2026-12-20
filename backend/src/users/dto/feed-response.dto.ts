@@ -40,14 +40,16 @@ export class FeedItemAuthorDto {
   @ApiProperty()
   stellar_address: string;
 
+  /** Omitted when the author has made it private. */
   @ApiPropertyOptional({ nullable: true })
-  username: string | null;
+  username?: string | null;
 
   @ApiPropertyOptional({ nullable: true })
   avatar_url: string | null;
 
-  @ApiProperty()
-  reputation_score: number;
+  /** Omitted when the author has made it private. */
+  @ApiPropertyOptional()
+  reputation_score?: number;
 }
 
 export class FeedItemDto {
