@@ -1,4 +1,11 @@
-import { useState, useCallback, useMemo, useRef, useEffect } from "react";
+import {
+  useState,
+  useCallback,
+  useMemo,
+  useRef,
+  useEffect,
+  type RefObject,
+} from "react";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -39,6 +46,13 @@ export interface AsyncFieldValidator {
   [fieldName: string]: AsyncValidatorFn[];
 }
 
+export interface FormErrorSummaryItem {
+  field: string;
+  id: string;
+  label?: string;
+  message: string;
+}
+
 // ---------------------------------------------------------------------------
 // Options & return shape
 // ---------------------------------------------------------------------------
@@ -54,12 +68,33 @@ interface UseFormValidationOptions {
    * Defaults to 300 ms.
    */
   asyncDebounceMs?: number;
+  /** Optional human-readable labels for fields shown in the error summary. */
+  fieldLabels?: Record<string, string>;
+  /** Optional DOM element IDs for fields (defaults to the field name). */
+  fieldIds?: Record<string, string>;
 }
 
 interface UseFormValidationReturn {
   values: Record<string, any>;
   touched: Record<string, boolean>;
   errors: Record<string, string | undefined>;
+  /** Ordered list of active errors kept in sync with field-level errors. */
+  errorSummary: FormErrorSummaryItem[];
+  /** True after a failed submit attempt; resets on successful submit or reset(). */
+  submitAttempted: boolean;
+  /** Increments on every failed submit so the error summary can re-focus. */
+  submitCount: number;
+  /** Ref to attach to the FormErrorSummary container for focus management. */
+  errorSummaryRef: RefObject<HTMLDivElement | null>;
+  /** Focuses the DOM input associated with `field`. */
+  focusField: (field: string) => void;
+  /**
+   * Wraps a submit handler: marks fields touched, runs sync + async validation,
+   * focuses the error summary on failure, or invokes `onValid` on success.
+   */
+  handleSubmit: (
+    onValid: (values: Record<string, any>) => void | Promise<void>,
+  ) => (event?: { preventDefault?: () => void }) => Promise<boolean>;
   /** True when any async validator for a field is in-flight. */
   pending: Record<string, boolean>;
   /** Alias for `pending` — true when any async validator for a field is in-flight. */
@@ -98,6 +133,8 @@ export function useFormValidation({
   asyncValidators = {},
   validateOnBlur = true,
   asyncDebounceMs = 300,
+  fieldLabels = {},
+  fieldIds = {},
 }: UseFormValidationOptions): UseFormValidationReturn {
   const [formState, setFormState] = useState<FormValidationState>(() => {
     const initial: FormValidationState = {};
@@ -111,6 +148,10 @@ export function useFormValidation({
     }
     return initial;
   });
+
+  const [submitAttempted, setSubmitAttempted] = useState(false);
+  const [submitCount, setSubmitCount] = useState(0);
+  const errorSummaryRef = useRef<HTMLDivElement | null>(null);
 
   // Always-current mirror of formState for use in callbacks that close over
   // stale state (e.g. async validators that run after a re-render).
@@ -406,11 +447,28 @@ export function useFormValidation({
       // synchronous call stack see the latest value.
       latestValues.current[field] = value;
 
-      // Update value in state.
-      setFormState((prev) => ({
-        ...prev,
-        [field]: { ...prev[field], value },
-      }));
+      // Keep field-level errors and error summary in sync when fixing an invalid field.
+      const hadError = Boolean(formStateRef.current[field]?.error);
+      const fieldSyncValidators = validators[field] ?? [];
+
+      setFormState((prev) => {
+        const current = prev[field];
+        let nextError = current?.error;
+        if (hadError && fieldSyncValidators.length > 0) {
+          nextError = undefined;
+          for (const validator of fieldSyncValidators) {
+            const err = validator(value);
+            if (err) {
+              nextError = err;
+              break;
+            }
+          }
+        }
+        return {
+          ...prev,
+          [field]: { ...current, value, error: nextError },
+        };
+      });
 
       if (!asyncValidators[field]?.length) return;
 
@@ -478,6 +536,9 @@ export function useFormValidation({
       // Reset validation sequence numbers to prevent stale validations
       validationSequence.current = {};
 
+      setSubmitAttempted(false);
+      setSubmitCount(0);
+
       const valuesToUse = newValues ?? initialValues;
 
       // Reset the eager value cache to valuesToUse.
@@ -507,6 +568,74 @@ export function useFormValidation({
     [initialValues],
   );
 
+  const focusField = useCallback(
+    (field: string) => {
+      if (typeof document === "undefined") return;
+      const targetId = fieldIds[field] ?? field;
+      const escapedField =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(field)
+          : field.replace(/["\\]/g, "\\$&");
+      const element =
+        document.getElementById(targetId) ??
+        document.querySelector<HTMLElement>(`[name="${escapedField}"]`);
+      if (element) {
+        element.focus();
+        if (typeof element.scrollIntoView === "function") {
+          element.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }
+    },
+    [fieldIds],
+  );
+
+  const handleSubmit = useCallback(
+    (onValid: (vals: Record<string, any>) => void | Promise<void>) =>
+      async (event?: { preventDefault?: () => void }): Promise<boolean> => {
+        event?.preventDefault?.();
+
+        const allFields = Array.from(
+          new Set([
+            ...Object.keys(formStateRef.current),
+            ...Object.keys(validators),
+            ...Object.keys(asyncValidators),
+          ]),
+        );
+
+        setFormState((prev) => {
+          const next = { ...prev };
+          for (const field of allFields) {
+            next[field] = {
+              value: latestValues.current[field] ?? prev[field]?.value ?? "",
+              pending: prev[field]?.pending ?? false,
+              error: prev[field]?.error,
+              touched: true,
+            };
+          }
+          return next;
+        });
+
+        const valid = await validateAllAsync();
+        if (!valid) {
+          setSubmitAttempted(true);
+          setSubmitCount((count) => count + 1);
+          return false;
+        }
+
+        setSubmitAttempted(false);
+        await onValid({ ...latestValues.current });
+        return true;
+      },
+    [validators, asyncValidators, validateAllAsync],
+  );
+
+  // Move focus to the error summary whenever a submit attempt fails
+  useEffect(() => {
+    if (submitCount > 0 && submitAttempted) {
+      errorSummaryRef.current?.focus();
+    }
+  }, [submitCount, submitAttempted]);
+
   // ---------------------------------------------------------------------------
   // Derived memos
   // ---------------------------------------------------------------------------
@@ -535,6 +664,29 @@ export function useFormValidation({
     return e;
   }, [formState]);
 
+  const errorSummary = useMemo<FormErrorSummaryItem[]>(() => {
+    const orderedKeys = Array.from(
+      new Set([
+        ...Object.keys(validators),
+        ...Object.keys(asyncValidators),
+        ...Object.keys(formState),
+      ]),
+    );
+    const items: FormErrorSummaryItem[] = [];
+    for (const field of orderedKeys) {
+      const message = formState[field]?.error;
+      if (message) {
+        items.push({
+          field,
+          id: fieldIds[field] ?? field,
+          label: fieldLabels[field],
+          message,
+        });
+      }
+    }
+    return items;
+  }, [formState, validators, asyncValidators, fieldIds, fieldLabels]);
+
   const pending = useMemo(() => {
     const p: Record<string, boolean> = {};
     for (const [key, state] of Object.entries(formState)) {
@@ -557,6 +709,12 @@ export function useFormValidation({
     values,
     touched,
     errors,
+    errorSummary,
+    submitAttempted,
+    submitCount,
+    errorSummaryRef,
+    focusField,
+    handleSubmit,
     pending,
     validating: pending,
     setState: setStateWithAsyncValidation,

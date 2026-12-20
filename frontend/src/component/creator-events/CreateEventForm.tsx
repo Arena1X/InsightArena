@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { Check, Copy, Share2, Twitter, ChevronRight, Loader2, AlertCircle, Trash2 } from "lucide-react";
 import { Button } from "@/component/ui/button";
+import { FormErrorSummary } from "@/component/ui/form-error-summary";
 import { useWallet } from "@/context/WalletContext";
 import { useCreatorEvents } from "@/hooks/useCreatorEvents";
 import type { MatchFormData } from "./AddMatchForm";
@@ -111,6 +112,7 @@ export default function CreateEventForm() {
   const [showBulkMatches, setShowBulkMatches] = useState(false);
 
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [submitCount, setSubmitCount] = useState(0);
   const [creationFee, setCreationFee] = useState<string | null>(null);
   const [isSigning, setIsSigning] = useState(false);
   const [txError, setTxError] = useState<string | null>(null);
@@ -120,6 +122,15 @@ export default function CreateEventForm() {
 
   function patch(partial: Partial<EventDraft>) {
     setDraft((prev) => ({ ...prev, ...partial }));
+    setErrors((prev) => {
+      const changedKeys = Object.keys(partial);
+      if (!changedKeys.some((key) => key in prev)) return prev;
+      const next = { ...prev };
+      for (const key of changedKeys) {
+        delete next[key];
+      }
+      return next;
+    });
   }
 
   useEffect(() => {
@@ -175,7 +186,11 @@ export default function CreateEventForm() {
         errs.rewardDistribution = `Reward distribution must sum to 100% (currently ${sum}%).`;
     }
     setErrors(errs);
-    return Object.keys(errs).length === 0;
+    const valid = Object.keys(errs).length === 0;
+    if (!valid) {
+      setSubmitCount((count) => count + 1);
+    }
+    return valid;
   }
 
   function handleSaveDraft() {
@@ -266,6 +281,31 @@ export default function CreateEventForm() {
       {step === 1 && (
         <div className="space-y-6 rounded-3xl border border-white/10 bg-slate-900/80 p-8">
           <h2 className="text-2xl font-semibold text-white">Event Details</h2>
+
+          <FormErrorSummary
+            errors={errors}
+            visible={submitCount > 0}
+            focusTrigger={submitCount}
+            fieldIds={{
+              title: "event-title",
+              description: "event-description",
+              startTime: "start-time",
+              endTime: "end-time",
+              maxParticipants: "max-participants",
+              prizePool: "prize-pool",
+              entryFee: "entry-fee",
+            }}
+            fieldLabels={{
+              title: "Event Title",
+              description: "Description",
+              startTime: "Event Starts At",
+              endTime: "Event Ends At",
+              maxParticipants: "Max Participants",
+              prizePool: "Prize Pool",
+              entryFee: "Entry Fee",
+              rewardDistribution: "Reward Distribution",
+            }}
+          />
 
           <div className="space-y-2">
             <label
