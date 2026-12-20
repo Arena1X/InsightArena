@@ -10,6 +10,7 @@ const mockUseRouter = vi.fn();
 vi.mock("next/navigation", () => ({
   useParams: () => mockUseParams(),
   useRouter: () => mockUseRouter(),
+  useSearchParams: () => new URLSearchParams(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -246,15 +247,22 @@ describe("MarketDetailPage", () => {
       });
 
       // Chart skeleton should still be visible
-      const chartSkeleton = container.querySelector(".h-80.w-full.rounded-xl");
+      const chartSkeleton = screen.getByRole("status", {
+        name: "Loading price history",
+      });
       expect(chartSkeleton).toBeInTheDocument();
+      container.querySelectorAll("[data-slot='skeleton']").forEach((skeleton) => {
+        expect(skeleton).toHaveClass("motion-reduce:animate-none");
+      });
 
       // Resolve price history
       resolvePriceHistory!(mockPriceHistory);
 
       // Wait for chart to render
       await waitFor(() => {
-        expect(screen.getByText("Price History")).toBeInTheDocument();
+        expect(
+          screen.queryByRole("status", { name: "Loading price history" })
+        ).not.toBeInTheDocument();
       });
     });
 
@@ -285,6 +293,50 @@ describe("MarketDetailPage", () => {
   });
 
   describe("Layout Shift Prevention", () => {
+    it("keeps the same section structure when data replaces the skeleton", async () => {
+      const recentHistory = [3, 2, 1].map((hoursAgo) => ({
+        timestamp: new Date(Date.now() - hoursAgo * 3_600_000).toISOString(),
+        price: 0.6,
+      }));
+      mockApiGet.mockImplementation((url: string) =>
+        Promise.resolve(
+          url.includes("/price-history") ? recentHistory : mockMarketData
+        )
+      );
+
+      const { container } = render(<MarketDetailPage />);
+
+      // jsdom has no layout engine, so compare the classes and child counts
+      // that determine each section's size and position.
+      const describeLayout = () => ({
+        classes: [
+          ".min-h-screen",
+          ".max-w-4xl",
+          ".rounded-2xl",
+          ".grid",
+          ".mt-8 > .w-fit",
+          ".mb-4.mt-6",
+          ".bg-slate-900\\/50",
+        ].map((selector) => {
+          const element = container.querySelector(selector);
+          return element && [...element.classList].sort().join(" ");
+        }),
+        sectionCount: container.querySelector(".max-w-4xl")?.children.length,
+        cardRowCount: container.querySelector(".rounded-2xl")?.children.length,
+        statCount: container.querySelector(".grid")?.children.length,
+      });
+
+      const loadingLayout = describeLayout();
+      expect(loadingLayout.classes).not.toContain(null);
+
+      await waitFor(() => {
+        expect(screen.getByText("Odds History")).toBeInTheDocument();
+      });
+
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      expect(describeLayout()).toEqual(loadingLayout);
+    });
+
     it("maintains consistent container width during loading and content display", async () => {
       mockApiGet.mockImplementation((url: string) => {
         if (url.includes("/price-history")) {
