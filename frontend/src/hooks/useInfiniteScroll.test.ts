@@ -1,19 +1,46 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, render, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { appendUniqueByKey, useInfiniteScroll } from "./useInfiniteScroll";
 
 // jsdom has no IntersectionObserver — provide a no-op mock
+let intersectionCallback: IntersectionObserverCallback | undefined;
+
 beforeEach(() => {
-  const mockObserver = vi.fn().mockImplementation(() => ({
-    observe: vi.fn(),
-    unobserve: vi.fn(),
-    disconnect: vi.fn(),
-  }));
+  intersectionCallback = undefined;
+  const mockObserver = vi.fn().mockImplementation(
+    (callback: IntersectionObserverCallback) => {
+      intersectionCallback = callback;
+      return {
+        observe: vi.fn(),
+        unobserve: vi.fn(),
+        disconnect: vi.fn(),
+      };
+    },
+  );
   vi.stubGlobal("IntersectionObserver", mockObserver);
 });
 
 type Entry = { username: string; rank: number };
+
+function ObservedSentinel({
+  onLoadMore,
+}: {
+  onLoadMore: () => Promise<number | void>;
+}) {
+  const { observerTarget } = useInfiniteScroll({ onLoadMore });
+  return <div ref={observerTarget} />;
+}
+
+function intersectSentinel() {
+  if (!intersectionCallback) {
+    throw new Error("IntersectionObserver callback was not registered");
+  }
+  intersectionCallback(
+    [{ isIntersecting: true } as IntersectionObserverEntry],
+    {} as IntersectionObserver,
+  );
+}
 
 describe("appendUniqueByKey", () => {
   it("appends additional pages without duplicating entries", () => {
@@ -53,6 +80,41 @@ describe("appendUniqueByKey", () => {
 });
 
 describe("useInfiniteScroll", () => {
+  it("loads the next page when the sentinel enters the viewport", async () => {
+    const onLoadMore = vi.fn().mockResolvedValue(4);
+
+    render(<ObservedSentinel onLoadMore={onLoadMore} />);
+
+    act(() => intersectSentinel());
+
+    await waitFor(() => {
+      expect(onLoadMore).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("does not fetch the same page for rapid intersections while loading", async () => {
+    let resolveLoad!: (count: number) => void;
+    const onLoadMore = vi.fn(
+      () =>
+        new Promise<number>((resolve) => {
+          resolveLoad = resolve;
+        }),
+    );
+
+    render(<ObservedSentinel onLoadMore={onLoadMore} />);
+
+    act(() => {
+      intersectSentinel();
+      intersectSentinel();
+    });
+
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveLoad(1);
+    });
+  });
+
   it("exposes a loadMore function that triggers onLoadMore", async () => {
     const onLoadMore = vi.fn().mockResolvedValue(5);
 

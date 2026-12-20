@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useMemo, useCallback } from "react";
+import { useEffect, useState, useMemo, useCallback, useRef } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import {
   apiClient,
@@ -78,6 +78,20 @@ export default function MarketsPage() {
   const [viewMode, setViewMode] = useState<"all" | "favorites">(
     searchParams.get("view") === "favorites" ? "favorites" : "all",
   );
+
+  const categoryParam = searchParams.get("category");
+  const previousCategoryParam = useRef(categoryParam);
+
+  useEffect(() => {
+    const categoriesFromUrl = parseCategoriesParam(categoryParam, CATEGORIES);
+    setSelectedCategories((current) =>
+      current.length === categoriesFromUrl.length &&
+      current.every((category, index) => category === categoriesFromUrl[index])
+        ? current
+        : categoriesFromUrl,
+    );
+  }, [categoryParam]);
+
   // Save scroll position before navigating away
   useEffect(() => {
     const saveScrollPosition = () => {
@@ -164,6 +178,13 @@ export default function MarketsPage() {
 
   // Update URL when category, status, sort, ending-soon, search, or view changes
   useEffect(() => {
+    const categoryChangedInUrl =
+      previousCategoryParam.current !== categoryParam;
+    previousCategoryParam.current = categoryParam;
+    if (categoryChangedInUrl) {
+      return;
+    }
+
     const params = new URLSearchParams(searchParams);
     if (selectedCategories.length === 0) {
       params.delete("category");
@@ -195,7 +216,10 @@ export default function MarketsPage() {
     } else {
       params.delete("view");
     }
-    router.push(`?${params.toString()}`);
+    const query = params.toString();
+    if (query !== searchParams.toString()) {
+      router.push(query ? `?${query}` : "?");
+    }
   }, [
     selectedCategories,
     selectedStatus,
@@ -205,6 +229,7 @@ export default function MarketsPage() {
     viewMode,
     router,
     searchParams,
+    categoryParam,
   ]);
 
   // Filter markets by category, status, ending-soon, search, and favorites; then sort
@@ -493,7 +518,11 @@ export default function MarketsPage() {
                 />
 
                 {isLoadingMore && (
-                  <div className="flex justify-center py-8">
+                  <div
+                    role="status"
+                    aria-label="Loading more markets"
+                    className="flex justify-center py-8"
+                  >
                     <Loader2 className="h-6 w-6 animate-spin text-[#4FD1C5]" />
                   </div>
                 )}

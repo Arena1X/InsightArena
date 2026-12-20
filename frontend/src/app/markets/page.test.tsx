@@ -12,8 +12,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import MarketsPage from "./page";
 
-const mockPush = vi.fn();
 let mockSearch = "";
+const mockPush = vi.fn();
+let mockIsLoadingMore = false;
+const mockGetMarkets = vi.fn(async (_url: string) => mockMarkets);
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: mockPush, replace: vi.fn() }),
@@ -27,7 +29,7 @@ const mockMarkets = [
 ];
 
 vi.mock("@/lib/api", () => ({
-  apiClient: { get: vi.fn(async () => mockMarkets) },
+  apiClient: { get: mockGetMarkets },
   ApiError: class ApiError extends Error {},
   sortMarkets: <T,>(items: T[]) => items,
   isEndingSoon: () => false,
@@ -47,10 +49,16 @@ vi.mock("@/context/PredictionSlipContext", () => ({
 }));
 
 vi.mock("@/hooks/useInfiniteScroll", () => ({
-  useInfiniteScroll: () => ({
+  useInfiniteScroll: ({
+    onLoadMore,
+  }: {
+    onLoadMore: () => Promise<number | void>;
+  }) => ({
     observerTarget: { current: null },
-    isLoading: false,
-    loadMore: vi.fn(),
+    isLoading: mockIsLoadingMore,
+    loadMore: () => {
+      void onLoadMore();
+    },
     announcement: "",
   }),
 }));
@@ -84,6 +92,9 @@ describe("MarketsPage category chips", () => {
   beforeEach(() => {
     mockPush.mockClear();
     mockSearch = "";
+    mockIsLoadingMore = false;
+    mockGetMarkets.mockReset();
+    mockGetMarkets.mockImplementation(async () => mockMarkets);
     sessionStorage.clear();
   });
 
@@ -130,6 +141,60 @@ describe("MarketsPage category chips", () => {
       "Champions League winner",
       "Fed rate cut in March?",
     ]);
+  });
+
+  it("loads the next page and shows the end state when exhausted", async () => {
+    const firstPage = Array.from({ length: 12 }, (_, index) => ({
+      ...mockMarkets[index % mockMarkets.length],
+      id: `page-0-${index}`,
+      title: `Market ${index}`,
+    }));
+    const secondPage = [{ ...mockMarkets[0], id: "page-1-0", title: "Next page market" }];
+    mockGetMarkets.mockImplementation(async (url) =>
+      url.includes("page=0") ? firstPage : secondPage,
+    );
+
+    render(<MarketsPage />);
+    await screen.findByText("Market 0");
+
+    fireEvent.click(screen.getByRole("button", { name: /load more markets/i }));
+
+    await screen.findByText("Next page market");
+    expect(mockGetMarkets).toHaveBeenNthCalledWith(
+      2,
+      "/markets?page=1&limit=12",
+    );
+    expect(
+      screen.getByText("You've reached the end of the list"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows a loading status while another page is being fetched", async () => {
+    mockIsLoadingMore = true;
+    render(<MarketsPage />);
+
+    await screen.findByText("Bitcoin above $100k?");
+    expect(
+      screen.getByRole("status", { name: /loading more markets/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("restores category selections when navigating back and forward", async () => {
+    const { rerender } = render(<MarketsPage />);
+    await screen.findByText("Bitcoin above $100k?");
+
+    fireEvent.click(chip("Crypto"));
+    expect(chip("Crypto")).toHaveAttribute("aria-pressed", "true");
+
+    mockSearch = "category=Crypto";
+    rerender(<MarketsPage />);
+    mockSearch = "";
+    rerender(<MarketsPage />);
+    expect(chip("Crypto")).toHaveAttribute("aria-pressed", "false");
+
+    mockSearch = "category=Crypto";
+    rerender(<MarketsPage />);
+    expect(chip("Crypto")).toHaveAttribute("aria-pressed", "true");
   });
 
   it("clears the filter and the URL when clear is clicked", async () => {

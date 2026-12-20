@@ -1,4 +1,5 @@
 import StatCard, { StatCardProps } from "../rewards/StatCard";
+import { ShareButton } from "@/component/ui/ShareButton";
 
 function UsersIcon() {
   return (
@@ -112,11 +113,42 @@ const DEFAULT_STATS: StatCardProps[] = [
 
 interface LeaderboardOverviewProps {
   stats?: StatCardProps[];
+  shareableRank?: {
+    username: string;
+    rank: number;
+    score: number;
+    season: string;
+  };
 }
 
 export default function LeaderboardOverview({
   stats = DEFAULT_STATS,
+  shareableRank,
 }: LeaderboardOverviewProps) {
+  const displayedStats = shareableRank
+    ? stats.map((stat) =>
+        stat.label === "Your Rank"
+          ? {
+              ...stat,
+              value: `#${shareableRank.rank}`,
+              supportingText: `${shareableRank.score.toLocaleString()} pts · ${shareableRank.season}`,
+            }
+          : stat,
+      )
+    : stats;
+
+  const shareParams = shareableRank
+    ? new URLSearchParams({
+        username: shareableRank.username,
+        rank: String(shareableRank.rank),
+        score: String(shareableRank.score),
+        season: shareableRank.season,
+      })
+    : null;
+  const shareUrl = shareParams
+    ? `/leaderboard/share?${shareParams.toString()}`
+    : undefined;
+
   return (
     <div className="space-y-6">
       {/* Header row */}
@@ -138,7 +170,7 @@ export default function LeaderboardOverview({
 
       {/* Stat cards grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {stats.map((stat, i) => (
+        {displayedStats.map((stat, i) => (
           <StatCard
             key={i}
             label={stat.label}
@@ -149,6 +181,32 @@ export default function LeaderboardOverview({
           />
         ))}
       </div>
+
+      {shareableRank && shareUrl && (
+        <section
+          aria-label="Shareable leaderboard rank card"
+          className="flex flex-col gap-4 rounded-2xl border border-[#F5C451]/30 bg-gradient-to-br from-[#1b2233] to-[#111726] p-5 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-widest text-[#F5C451]">
+              {shareableRank.season}
+            </p>
+            <p className="mt-2 text-xl font-bold text-white">
+              {shareableRank.username} · Rank #{shareableRank.rank}
+            </p>
+            <p className="mt-1 text-sm text-gray-300">
+              {shareableRank.score.toLocaleString()} points
+            </p>
+          </div>
+          <ShareButton
+            title={`${shareableRank.username}'s leaderboard rank`}
+            entity="leaderboard"
+            description={`${shareableRank.username} is ranked #${shareableRank.rank} with ${shareableRank.score.toLocaleString()} points in ${shareableRank.season} on InsightArena.`}
+            url={shareUrl}
+            ariaLabel="Share leaderboard rank"
+          />
+        </section>
+      )}
     </div>
   );
 }
