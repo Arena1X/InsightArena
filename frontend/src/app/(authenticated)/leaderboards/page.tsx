@@ -8,6 +8,7 @@ import LeaderboardTable, {
   type LeaderboardEntry,
   RankDelta,
 } from "@/component/leaderboard/LeaderboardTable";
+import { useWallet } from "@/context/WalletContext";
 import { useLeaderboard } from "@/hooks/useLeaderboard";
 import type { LeaderboardEntryResponse } from "@/lib/api";
 
@@ -275,6 +276,7 @@ export default function LeaderboardsPage() {
   } = useLeaderboard();
 
   const [showCompare, setShowCompare] = useState(false);
+  const { user, address } = useWallet();
 
   // Derive the display name for the currently selected season.
   const selectedSeason = seasons.find((s) => s.id === seasonId);
@@ -291,13 +293,30 @@ export default function LeaderboardsPage() {
 
   const top3 = tableEntries.slice(0, 3);
 
-  // The "your rank" card — use the first entry that could be "you" (no wallet
-  // context here; show the top entry as a demo when no wallet is connected).
-  const myEntry = tableEntries[0];
+  const myEntry =
+    tableEntries.find(
+      (entry) =>
+        (user?.username && entry.username === user.username) ||
+        (address && entry.stellar_address === address),
+    ) ?? (!user && !address ? tableEntries[0] : undefined);
 
   return (
     <div className="space-y-6 p-4 sm:p-6">
-      <LeaderboardOverview />
+      <LeaderboardOverview
+        shareableRank={
+          myEntry
+            ? {
+                username:
+                  myEntry.username ??
+                  myEntry.stellar_address?.slice(0, 8) ??
+                  "Predictor",
+                rank: myEntry.rank,
+                score: myEntry.points,
+                season: seasonName,
+              }
+            : undefined
+        }
+      />
 
       {/* Your rank card — only when we have live data */}
       {!isLoading && myEntry && (

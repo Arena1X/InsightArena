@@ -749,7 +749,7 @@ export function detectTies<T extends LeaderboardEntryForTieBreak>(
 
 // ── Share deep links (#1567) ────────────────────────────────────────────────
 
-export type ShareEntityType = "market" | "event" | "profile";
+export type ShareEntityType = "market" | "event" | "profile" | "leaderboard";
 
 /** Where a share was initiated from, recorded as `utm_source`. */
 export type ShareChannel = "copy" | "native" | "twitter";
@@ -784,6 +784,8 @@ export function getShareText(entity: ShareEntityType, title: string): string {
       return `Join "${title}" and compete on InsightArena.`;
     case "profile":
       return `Check out ${title}'s predictions on InsightArena.`;
+    case "leaderboard":
+      return `Check out ${title} on the InsightArena leaderboard.`;
   }
 }
 
