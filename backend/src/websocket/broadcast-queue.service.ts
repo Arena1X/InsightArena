@@ -1,7 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Optional } from '@nestjs/common';
-import type { Server } from 'socket.io';
+import type { Namespace, Server, Socket } from 'socket.io';
 
 interface QueuedMessage {
   /** Coalesce key: a later message with the same key replaces the earlier one in-queue. */
@@ -13,6 +13,18 @@ interface QueuedMessage {
 interface SocketQueue {
   messages: QueuedMessage[];
   flushTimer: NodeJS.Timeout;
+  /** When the transport was first seen full; null while it is draining. */
+  saturatedSince: number | null;
+}
+
+/**
+ * A gateway with a `namespace` is handed a Namespace, not the root Server:
+ * there `sockets` is the socket map itself rather than the default namespace.
+ */
+export function resolveNamespace(server: Server | Namespace): Namespace {
+  return (
+    server.sockets instanceof Map ? server : server.sockets
+  ) as Namespace;
 }
 
 export interface BroadcastQueueMetrics {
@@ -24,6 +36,8 @@ export interface BroadcastQueueMetrics {
   sent: number;
   /** Flushes skipped because the socket's transport write buffer was full. */
   deferred: number;
+  /** Sockets disconnected for staying saturated past the threshold. */
+  disconnected: number;
 }
 
 /**
@@ -53,7 +67,9 @@ export interface BroadcastQueueMetrics {
  * bounded queue. While the consumer stays slow, the queue keeps applying
  * the policy above — coalesce by key (latest wins), otherwise drop the
  * oldest — so per-socket memory never exceeds `maxQueueSize` messages and
- * nothing is pushed into an unbounded socket.io buffer.
+ * nothing is pushed into an unbounded socket.io buffer. A client whose
+ * transport stays full for `maxSaturationMs` is disconnected; it can
+ * reconnect and receive fresh values.
  */
 @Injectable()
 export class BroadcastQueueService implements OnModuleDestroy {
@@ -63,12 +79,14 @@ export class BroadcastQueueService implements OnModuleDestroy {
   private readonly maxQueueSize: number;
   private readonly flushIntervalMs: number;
   private readonly maxWriteBuffer: number;
+  private readonly maxSaturationMs: number;
 
   private readonly metrics: BroadcastQueueMetrics = {
     dropped: 0,
     coalesced: 0,
     sent: 0,
     deferred: 0,
+    disconnected: 0,
   };
 
   constructor(@Optional() private readonly configService?: ConfigService) {
@@ -79,6 +97,9 @@ export class BroadcastQueueService implements OnModuleDestroy {
     this.maxWriteBuffer =
       this.configService?.get<number>('BROADCAST_QUEUE_MAX_WRITE_BUFFER') ??
       50;
+    this.maxSaturationMs =
+      this.configService?.get<number>('BROADCAST_QUEUE_MAX_SATURATION_MS') ??
+      30_000;
   }
 
   /**
@@ -87,7 +108,7 @@ export class BroadcastQueueService implements OnModuleDestroy {
    * `socket.emit(...)` directly for high-frequency broadcast payloads.
    */
   enqueue(
-    server: Server,
+    server: Server | Namespace,
     socketId: string,
     key: string,
     event: string,
@@ -98,6 +119,7 @@ export class BroadcastQueueService implements OnModuleDestroy {
       queue = {
         messages: [],
         flushTimer: this.startFlushTimer(server, socketId),
+        saturatedSince: null,
       };
       this.queues.set(socketId, queue);
     }
@@ -138,7 +160,10 @@ export class BroadcastQueueService implements OnModuleDestroy {
     return this.queues.get(socketId)?.messages.length ?? 0;
   }
 
-  private startFlushTimer(server: Server, socketId: string): NodeJS.Timeout {
+  private startFlushTimer(
+    server: Server | Namespace,
+    socketId: string,
+  ): NodeJS.Timeout {
     const timer = setInterval(() => {
       this.flush(server, socketId);
     }, this.flushIntervalMs);
@@ -146,11 +171,11 @@ export class BroadcastQueueService implements OnModuleDestroy {
     return timer;
   }
 
-  private flush(server: Server, socketId: string): void {
+  private flush(server: Server | Namespace, socketId: string): void {
     const queue = this.queues.get(socketId);
     if (!queue || queue.messages.length === 0) return;
 
-    const socket = server.sockets.sockets.get(socketId);
+    const socket = resolveNamespace(server).sockets.get(socketId);
     if (!socket) {
       // Socket already disconnected; stop queueing for it.
       this.removeSocket(socketId);
@@ -162,8 +187,14 @@ export class BroadcastQueueService implements OnModuleDestroy {
     const writeBufferLength = socket.conn?.writeBuffer?.length ?? 0;
     if (writeBufferLength >= this.maxWriteBuffer) {
       this.metrics.deferred++;
+      const now = Date.now();
+      queue.saturatedSince ??= now;
+      if (now - queue.saturatedSince >= this.maxSaturationMs) {
+        this.disconnectSaturated(socket);
+      }
       return;
     }
+    queue.saturatedSince = null;
 
     const pending = queue.messages;
     queue.messages = [];
@@ -178,6 +209,18 @@ export class BroadcastQueueService implements OnModuleDestroy {
         );
       }
     }
+  }
+
+  private disconnectSaturated(socket: Socket): void {
+    this.logger.warn(
+      `[backpressure] disconnecting socket ${socket.id}: saturated for over ${this.maxSaturationMs}ms`,
+    );
+    this.metrics.disconnected++;
+    this.removeSocket(socket.id);
+    socket.disconnect(true);
+    // A graceful close waits for the write buffer to drain, which a stalled
+    // client never does; discard the buffer so the connection really closes.
+    socket.conn?.close?.(true);
   }
 
   onModuleDestroy(): void {

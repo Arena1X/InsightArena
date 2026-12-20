@@ -38,6 +38,7 @@ export class AuthController {
     private readonly configService: ConfigService,
   ) {}
 
+  @Public()
   @Post('challenge')
   @HttpCode(HttpStatus.OK)
   generateChallenge(@Body() generateChallengeDto: GenerateChallengeDto) {
@@ -47,6 +48,7 @@ export class AuthController {
     return { challenge };
   }
 
+  @Public()
   @Post('verify')
   @HttpCode(HttpStatus.OK)
   async verifyChallenge(@Body() verifyChallengeDto: VerifyChallengeDto) {

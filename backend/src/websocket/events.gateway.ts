@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { ConfigService } from '@nestjs/config';
-import { JwtService } from '@nestjs/jwt';
+import { JwtService, TokenExpiredError } from '@nestjs/jwt';
 import {
   ConnectedSocket,
   MessageBody,
@@ -44,6 +44,18 @@ interface SessionSnapshot {
 /** How long a session's subscriptions are retained after disconnect, to allow reconnect resume. */
 const SESSION_RETENTION_MS = 5 * 60_000;
 
+/** How long a client with an expired token may take to send `auth:refresh`. */
+const AUTH_REFRESH_TIMEOUT_MS = 30_000;
+
+/** Machine-readable codes sent alongside auth `error` events. */
+type AuthErrorCode =
+  | 'TOKEN_MISSING'
+  | 'TOKEN_INVALID'
+  | 'TOKEN_EXPIRED'
+  | 'TOKEN_USER_MISMATCH'
+  | 'AUTH_REFRESH_TIMEOUT'
+  | 'AUTH_REFRESH_REQUIRED';
+
 @WebSocketGateway({
   cors: { origin: '*', credentials: true },
   namespace: '/ws',
@@ -60,6 +72,10 @@ export class EventsGateway
   private readonly heartbeats = new Map<string, NodeJS.Timeout>();
   /** Tracks which market rooms each socket has subscribed to for cleanup on disconnect. */
   private readonly socketMarkets = new Map<string, Set<string>>(); // socketId → Set<marketId>
+  /** socketId → event/match rooms joined via `join`, so they can be resumed. */
+  private readonly socketRooms = new Map<string, Set<string>>();
+  /** Sockets whose handshake token had expired, awaiting `auth:refresh`. */
+  private readonly pendingRefresh = new Map<string, NodeJS.Timeout>();
   /** socketId → sessionId, so disconnect can snapshot subscriptions under a stable key. */
   private readonly socketSessions = new Map<string, string>();
   /** sessionId → last-known subscriptions, retained briefly to resume after reconnect. */
@@ -87,23 +103,144 @@ export class EventsGateway
 
     if (!token) {
       this.logger.warn(`Rejecting unauthenticated handshake: ${client.id}`);
-      client.emit('error', { message: 'Unauthorized' });
-      client.disconnect(true);
+      this.rejectAuth(client, 'TOKEN_MISSING', 'Unauthorized');
       return;
     }
 
     let payload: JwtHandshakePayload;
     try {
-      payload = this.jwtService.verify<JwtHandshakePayload>(token, {
-        secret: this.configService.get<string>('JWT_SECRET'),
-      });
-    } catch {
+      payload = this.verifyToken(token);
+    } catch (error) {
+      if (error instanceof TokenExpiredError) {
+        this.awaitTokenRefresh(client);
+        return;
+      }
       this.logger.warn(`Rejecting invalid handshake token: ${client.id}`);
-      client.emit('error', { message: 'Unauthorized' });
-      client.disconnect(true);
+      this.rejectAuth(client, 'TOKEN_INVALID', 'Unauthorized');
       return;
     }
 
+    await this.establishConnection(client, payload);
+  }
+
+  private verifyToken(token: string): JwtHandshakePayload {
+    return this.jwtService.verify<JwtHandshakePayload>(token, {
+      secret: this.configService.get<string>('JWT_SECRET'),
+    });
+  }
+
+  private rejectAuth(
+    client: AuthenticatedSocket,
+    code: AuthErrorCode,
+    message: string,
+  ): void {
+    client.emit('error', { code, message });
+    client.disconnect(true);
+  }
+
+  /**
+   * Keeps a socket whose handshake token has expired open, unauthenticated,
+   * until it sends `auth:refresh` with a new access token or times out.
+   */
+  private awaitTokenRefresh(client: AuthenticatedSocket): void {
+    this.logger.log(`Handshake token expired, awaiting refresh: ${client.id}`);
+    const timer = setTimeout(() => {
+      this.pendingRefresh.delete(client.id);
+      this.rejectAuth(
+        client,
+        'AUTH_REFRESH_TIMEOUT',
+        'Token refresh timed out',
+      );
+    }, AUTH_REFRESH_TIMEOUT_MS);
+    timer.unref?.();
+    this.pendingRefresh.set(client.id, timer);
+
+    client.emit('auth:expired', {
+      code: 'TOKEN_EXPIRED' satisfies AuthErrorCode,
+      message: 'Token expired; send auth:refresh with a new access token',
+      timeout_ms: AUTH_REFRESH_TIMEOUT_MS,
+    });
+  }
+
+  private clearPendingRefresh(socketId: string): boolean {
+    const timer = this.pendingRefresh.get(socketId);
+    if (!timer) return false;
+    clearTimeout(timer);
+    this.pendingRefresh.delete(socketId);
+    return true;
+  }
+
+  /** Rejects messages from sockets that still have to complete `auth:refresh`. */
+  private isAwaitingRefresh(client: AuthenticatedSocket): boolean {
+    if (!this.pendingRefresh.has(client.id)) return false;
+    client.emit('error', {
+      code: 'AUTH_REFRESH_REQUIRED' satisfies AuthErrorCode,
+      message: 'Unauthorized',
+    });
+    return true;
+  }
+
+  /**
+   * Token refresh handshake.
+   *
+   * Client sends: `{ event: 'auth:refresh', data: { token } }` with a new
+   * access token, after `auth:expired` or at any time while connected.
+   * Server responds with `auth:refreshed` ({ sessionId }) and keeps the
+   * client's subscriptions, or with an `error` carrying a code and disconnects.
+   */
+  @SubscribeMessage('auth:refresh')
+  async handleAuthRefresh(
+    @ConnectedSocket() client: AuthenticatedSocket,
+    @MessageBody() data: { token?: string },
+  ): Promise<void> {
+    if (!this.checkRateLimit(client.id)) {
+      client.emit('error', { message: 'Rate limit exceeded' });
+      client.disconnect();
+      return;
+    }
+
+    const wasPending = this.clearPendingRefresh(client.id);
+
+    const token = data?.token;
+    if (!token || typeof token !== 'string') {
+      this.rejectAuth(client, 'TOKEN_MISSING', 'Refreshed token is missing');
+      return;
+    }
+
+    let payload: JwtHandshakePayload;
+    try {
+      payload = this.verifyToken(token.replace('Bearer ', ''));
+    } catch (error) {
+      this.logger.warn(`Rejecting invalid refreshed token: ${client.id}`);
+      if (error instanceof TokenExpiredError) {
+        this.rejectAuth(client, 'TOKEN_EXPIRED', 'Refreshed token is expired');
+      } else {
+        this.rejectAuth(client, 'TOKEN_INVALID', 'Refreshed token is invalid');
+      }
+      return;
+    }
+
+    if (wasPending) {
+      await this.establishConnection(client, payload);
+    } else if (client.userAddress !== payload.stellar_address) {
+      this.rejectAuth(
+        client,
+        'TOKEN_USER_MISMATCH',
+        'Refreshed token belongs to a different user',
+      );
+      return;
+    }
+
+    client.emit('auth:refreshed', {
+      sessionId: this.socketSessions.get(client.id),
+    });
+  }
+
+  /** Registers an authenticated socket and resumes its prior session, if any. */
+  private async establishConnection(
+    client: AuthenticatedSocket,
+    payload: JwtHandshakePayload,
+  ): Promise<void> {
     const userAddress = payload.stellar_address;
     client.userAddress = userAddress;
     this.connections.set(client.id, userAddress);
@@ -169,8 +306,11 @@ export class EventsGateway
         this.sessionExpiry.delete(requestedSessionId!);
       }
 
-      for (const room of existing.rooms) {
-        await client.join(room);
+      if (existing.rooms.size > 0) {
+        this.socketRooms.set(client.id, new Set(existing.rooms));
+        for (const room of existing.rooms) {
+          await client.join(room);
+        }
       }
       if (existing.markets.size > 0) {
         this.socketMarkets.set(client.id, new Set(existing.markets));
@@ -193,13 +333,6 @@ export class EventsGateway
     return sessionId;
   }
 
-  /** Rooms currently joined by this socket, excluding its own default/user room bookkeeping. */
-  private getTrackedRooms(client: AuthenticatedSocket): Set<string> {
-    const rooms = new Set(client.rooms ?? []);
-    rooms.delete(client.id);
-    return rooms;
-  }
-
   private trackActivity(client: AuthenticatedSocket): void {
     this.analyticsService.trackActiveSession(client.id);
     this.broadcastActiveUsers();
@@ -212,6 +345,7 @@ export class EventsGateway
 
   handleDisconnect(client: AuthenticatedSocket): void {
     this.clearHeartbeat(client.id);
+    this.clearPendingRefresh(client.id);
     this.rateLimits.delete(client.id);
     this.analyticsService.removeActiveSession(client.id);
     this.broadcastActiveUsers();
@@ -234,7 +368,8 @@ export class EventsGateway
     if (sessionId && userAddress) {
       this.sessions.set(sessionId, {
         userAddress,
-        rooms: this.getTrackedRooms(client),
+        // Tracked by us: socket.io has already emptied `client.rooms` here.
+        rooms: this.socketRooms.get(client.id) ?? new Set(),
         markets: markets ?? new Set(),
       });
       const expiry = setTimeout(() => {
@@ -245,6 +380,7 @@ export class EventsGateway
       this.sessionExpiry.set(sessionId, expiry);
     }
     this.socketSessions.delete(client.id);
+    this.socketRooms.delete(client.id);
 
     this.logger.log(`Client disconnected: ${client.id}`);
   }
@@ -254,6 +390,11 @@ export class EventsGateway
       clearInterval(heartbeat);
     }
     this.heartbeats.clear();
+    for (const timer of this.pendingRefresh.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingRefresh.clear();
+    this.socketRooms.clear();
     this.socketMarkets.clear();
     for (const expiry of this.sessionExpiry.values()) {
       clearTimeout(expiry);
@@ -267,6 +408,8 @@ export class EventsGateway
     @ConnectedSocket() client: AuthenticatedSocket,
     @MessageBody() room: string,
   ): Promise<void> {
+    if (this.isAwaitingRefresh(client)) return;
+
     if (!this.checkRateLimit(client.id)) {
       client.emit('error', { message: 'Rate limit exceeded' });
       client.disconnect();
@@ -289,6 +432,10 @@ export class EventsGateway
     }
 
     await client.join(room);
+    if (!this.socketRooms.has(client.id)) {
+      this.socketRooms.set(client.id, new Set());
+    }
+    this.socketRooms.get(client.id)!.add(room);
     client.emit('joined', { room });
     this.logger.debug(`${client.id} joined ${room}`);
     this.trackActivity(client);
@@ -299,7 +446,10 @@ export class EventsGateway
     @ConnectedSocket() client: AuthenticatedSocket,
     @MessageBody() room: string,
   ): Promise<void> {
+    if (this.isAwaitingRefresh(client)) return;
+
     await client.leave(room);
+    this.socketRooms.get(client.id)?.delete(room);
     client.emit('left', { room });
     this.trackActivity(client);
   }
@@ -358,6 +508,8 @@ export class EventsGateway
     @ConnectedSocket() client: AuthenticatedSocket,
     @MessageBody() marketId: string,
   ): Promise<void> {
+    if (this.isAwaitingRefresh(client)) return;
+
     if (!this.checkRateLimit(client.id)) {
       client.emit('error', { message: 'Rate limit exceeded' });
       client.disconnect();
@@ -400,6 +552,8 @@ export class EventsGateway
     @ConnectedSocket() client: AuthenticatedSocket,
     @MessageBody() marketId: string,
   ): Promise<void> {
+    if (this.isAwaitingRefresh(client)) return;
+
     if (!marketId || !UUID_RE.test(marketId)) {
       client.emit('error', { message: 'Invalid market id' });
       return;

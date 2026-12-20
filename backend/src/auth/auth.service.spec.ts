@@ -1,4 +1,4 @@
-import { UnauthorizedException } from '@nestjs/common';
+import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { Test, TestingModule } from '@nestjs/testing';
@@ -12,7 +12,7 @@ import { AuthAuditEvent } from './entities/auth-audit-event.entity';
 import { AuthService } from './auth.service';
 
 type UsersRepoMock = jest.Mocked<
-  Pick<Repository<User>, 'findOneBy' | 'create' | 'save'>
+  Pick<Repository<User>, 'findOneBy' | 'findOne' | 'create' | 'save'>
 >;
 
 type PreferencesRepoMock = jest.Mocked<
@@ -57,6 +57,7 @@ describe('AuthService', () => {
           provide: getRepositoryToken(User),
           useValue: {
             findOneBy: jest.fn(),
+            findOne: jest.fn(),
             create: jest.fn(),
             save: jest.fn(),
           },
@@ -250,6 +251,27 @@ describe('AuthService', () => {
       service.verifySignature(address, 'signed-hex'),
     ).rejects.toThrow('Challenge already used');
     expect(verifySignature).toHaveBeenCalledTimes(1);
+  });
+
+  it('verifySignature() blocks login for a soft-deleted account, which can still sign a new challenge', async () => {
+    jest.spyOn(service, 'verifyStellarSignature').mockReturnValue(true);
+    usersRepository.findOneBy.mockResolvedValue(null);
+    usersRepository.findOne.mockResolvedValue({
+      id: 'u-deleted',
+      deleted_at: new Date(),
+      purged_at: null,
+    } as User);
+
+    service.generateChallenge(address);
+    await expect(service.verifySignature(address, 'signed-hex')).rejects.toThrow(
+      ForbiddenException,
+    );
+    expect(usersRepository.save).not.toHaveBeenCalled();
+
+    service.generateChallenge(address);
+    expect(() =>
+      service.verifyWalletOwnership(address, 'signed-hex'),
+    ).not.toThrow();
   });
 
   it('isValidChallenge() deletes and rejects expired challenges', () => {

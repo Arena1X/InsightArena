@@ -147,6 +147,12 @@ class EnvironmentVariables {
   @Min(1)
   EXPORT_TTL_HOURS?: number = 48;
 
+  /** Default: 30 — days a deleted account can be restored before it is purged */
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  ACCOUNT_DELETION_GRACE_DAYS?: number = 30;
+
   /** Default: 0 * * * * */
   @IsOptional()
   @IsString()
@@ -347,11 +353,22 @@ class EnvironmentVariables {
   @Min(1)
   MATCH_RESULTS_POLL_INTERVAL_MS?: number;
 
+  /** Comma-separated result sources, highest priority first. Default: unset */
+  @IsOptional()
+  @IsString()
+  MATCH_RESULTS_SOURCES?: string;
+
   /** Default: 500 */
   @IsOptional()
   @IsNumber()
   @Min(1)
   ODDS_THROTTLE_MS?: number;
+
+  /** Default: 30000 — how long a client may stay saturated before disconnect */
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  BROADCAST_QUEUE_MAX_SATURATION_MS?: number;
 
   /** Default: unset */
   @IsOptional()

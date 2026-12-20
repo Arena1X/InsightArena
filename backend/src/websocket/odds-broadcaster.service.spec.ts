@@ -135,4 +135,17 @@ describe('OddsBroadcasterService', () => {
       expect(delivered[1].odds[0].count).toBe(2);
     });
   });
+
+  it('finds room members when the gateway server is a namespace', () => {
+    gateway.server = {
+      sockets: new Map(),
+      adapter: { rooms: new Map([[room, new Set(['socket-a'])]]) },
+    };
+
+    service.broadcastOddsUpdate(marketId, [
+      { outcome: 'Yes', count: 1, total_staked_stroops: '10' },
+    ]);
+
+    expect(broadcastQueue.enqueue).toHaveBeenCalledTimes(1);
+  });
 });

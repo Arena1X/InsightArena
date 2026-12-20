@@ -35,7 +35,9 @@ describe('ExternalResultIngestionService', () => {
   const divergenceRepository = {
     create: jest.fn((value) => value),
     save: jest.fn(),
+    find: jest.fn(),
   };
+  const configValues: Record<string, unknown> = {};
   const notificationGenerator = {
     notifyOracleDivergence: jest.fn(),
   };
@@ -65,11 +67,15 @@ describe('ExternalResultIngestionService', () => {
         { provide: EXTERNAL_RESULT_FEED_CLIENT, useValue: feedClient },
         {
           provide: ConfigService,
-          useValue: { get: jest.fn((_key, fallback) => fallback) },
+          useValue: {
+            get: jest.fn((key, fallback) => configValues[key] ?? fallback),
+          },
         },
       ],
     }).compile();
     service = module.get(ExternalResultIngestionService);
+    delete configValues.MATCH_RESULTS_SOURCES;
+    divergenceRepository.find.mockResolvedValue([]);
     feedClient.fetchResults.mockResolvedValue([payload]);
   });
 
@@ -255,5 +261,136 @@ describe('ExternalResultIngestionService', () => {
     expect(divergenceRepository.save).not.toHaveBeenCalled();
     expect(notificationGenerator.notifyOracleDivergence).not.toHaveBeenCalled();
     expect(matchRepository.save).not.toHaveBeenCalled();
+  });
+
+  describe('source priority', () => {
+    const backupPayload = {
+      ...payload,
+      homeScore: 0,
+      awayScore: 3,
+      winningTeam: WinningTeam.TEAM_B,
+    };
+    let match: Match;
+    let warning: jest.SpyInstance;
+
+    /** Each source responds with its results, or rejects when given an Error. */
+    const mockSources = (
+      responses: Record<string, (typeof payload)[] | Error>,
+    ) => {
+      feedClient.fetchResults.mockImplementation((source) => {
+        const response = responses[source!];
+        return response instanceof Error
+          ? Promise.reject(response)
+          : Promise.resolve(response);
+      });
+    };
+
+    beforeEach(() => {
+      warning = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+      configValues.MATCH_RESULTS_SOURCES = 'primary, backup';
+      match = {
+        id: 'match-1',
+        external_id: payload.externalId,
+        result_submitted: false,
+        dispute_status: null,
+      } as Match;
+      matchRepository.findOne.mockResolvedValue(match);
+      resultRepository.findOne.mockResolvedValue(null);
+    });
+
+    afterEach(() => warning.mockRestore());
+
+    it('queues the result of the highest-priority available source', async () => {
+      mockSources({ primary: [payload], backup: [backupPayload] });
+
+      await service.ingest();
+
+      expect(resultRepository.save).toHaveBeenCalledTimes(1);
+      expect(resultRepository.save).toHaveBeenCalledWith(
+        expect.objectContaining({ home_score: 2, away_score: 1 }),
+      );
+    });
+
+    it('follows the configured order rather than a fixed one', async () => {
+      configValues.MATCH_RESULTS_SOURCES = 'backup,primary';
+      mockSources({ primary: [payload], backup: [backupPayload] });
+
+      await service.ingest();
+
+      expect(resultRepository.save).toHaveBeenCalledWith(
+        expect.objectContaining({ home_score: 0, away_score: 3 }),
+      );
+    });
+
+    it('records a conflict for review when sources disagree', async () => {
+      mockSources({ primary: [payload], backup: [backupPayload] });
+
+      await service.ingest();
+
+      expect(divergenceRepository.save).toHaveBeenCalledTimes(1);
+      expect(divergenceRepository.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          match,
+          source_a_name: 'primary',
+          source_a_value: {
+            home_score: 2,
+            away_score: 1,
+            winning_team: WinningTeam.TEAM_A,
+          },
+          source_b_name: 'backup',
+          source_b_value: {
+            home_score: 0,
+            away_score: 3,
+            winning_team: WinningTeam.TEAM_B,
+          },
+        }),
+      );
+      expect(match.dispute_status).toBe(MatchDisputeStatus.DISPUTED_SOURCE);
+    });
+
+    it('does not record the same conflict again on the next poll', async () => {
+      mockSources({ primary: [payload], backup: [backupPayload] });
+      await service.ingest();
+      divergenceRepository.find.mockResolvedValue([
+        divergenceRepository.save.mock.calls[0][0],
+      ]);
+
+      await service.ingest();
+
+      expect(divergenceRepository.save).toHaveBeenCalledTimes(1);
+      expect(
+        notificationGenerator.notifyOracleDivergence,
+      ).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not record a conflict when sources agree', async () => {
+      mockSources({ primary: [payload], backup: [{ ...payload }] });
+
+      await service.ingest();
+
+      expect(divergenceRepository.save).not.toHaveBeenCalled();
+      expect(resultRepository.save).toHaveBeenCalledTimes(1);
+    });
+
+    it('falls through to the next source when the top one is unavailable', async () => {
+      mockSources({ primary: new Error('503'), backup: [backupPayload] });
+
+      await service.ingest();
+
+      expect(resultRepository.save).toHaveBeenCalledWith(
+        expect.objectContaining({ home_score: 0, away_score: 3 }),
+      );
+      expect(divergenceRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('falls through when the top source has no result for the match', async () => {
+      mockSources({ primary: [], backup: [backupPayload] });
+
+      await service.ingest();
+
+      expect(resultRepository.save).toHaveBeenCalledWith(
+        expect.objectContaining({ home_score: 0, away_score: 3 }),
+      );
+    });
   });
 });

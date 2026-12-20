@@ -2,6 +2,7 @@ import {
   BadRequestException,
   GoneException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -10,7 +11,10 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { DataSource, In, LessThan, Repository } from 'typeorm';
 import * as fs from 'fs/promises';
 import * as path from 'path';
+import { normalizeStellarAddress } from '../users/users.service';
 import { DataExportJob } from './entities/data-export-job.entity';
+
+const DEFAULT_DELETION_GRACE_DAYS = 30;
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -28,6 +32,8 @@ export interface ExportCleanupResult {
 
 @Injectable()
 export class AccountService {
+  private readonly logger = new Logger(AccountService.name);
+
   constructor(
     @InjectRepository(DataExportJob)
     private readonly jobRepo: Repository<DataExportJob>,
@@ -205,20 +211,100 @@ export class AccountService {
     };
   }
 
-  async deleteAccount(userId: string): Promise<void> {
-    const filePaths: string[] = [];
+  /** Days a soft-deleted account can still be restored before it is purged. */
+  private deletionGraceDays(): number {
+    return Number(
+      this.configService.get<number>(
+        'ACCOUNT_DELETION_GRACE_DAYS',
+        DEFAULT_DELETION_GRACE_DAYS,
+      ),
+    );
+  }
 
+  /**
+   * Soft-deletes the account. Setting deleted_at blocks login and existing
+   * access tokens; the data itself is kept until {@link purgeExpiredAccounts}
+   * runs after the grace period, so {@link restoreAccount} can undo this.
+   */
+  async deleteAccount(userId: string): Promise<void> {
     await this.dataSource.transaction(async (manager) => {
       const [user] = await manager.query(
-        `SELECT stellar_address, deleted_at FROM users WHERE id = $1`,
+        `SELECT deleted_at FROM users WHERE id = $1 FOR UPDATE`,
         [userId],
       );
       if (!user) throw new NotFoundException('User not found');
 
-      // Idempotent: if already deleted, return without error
-      if (user.deleted_at) {
-        return;
+      // Idempotent: a repeated request must not extend the grace period
+      if (user.deleted_at) return;
+
+      await manager.query(`UPDATE users SET deleted_at = NOW() WHERE id = $1`, [
+        userId,
+      ]);
+      await manager.query(`DELETE FROM refresh_tokens WHERE user_id = $1`, [
+        userId,
+      ]);
+    });
+  }
+
+  /** Restores a soft-deleted account that is still within its grace period. */
+  async restoreAccount(stellarAddress: string): Promise<void> {
+    await this.dataSource.transaction(async (manager) => {
+      const [user] = await manager.query(
+        `SELECT id, deleted_at, purged_at,
+                deleted_at <= NOW() - $2::double precision * INTERVAL '1 day' AS grace_expired
+         FROM users WHERE stellar_address = $1 FOR UPDATE`,
+        [normalizeStellarAddress(stellarAddress), this.deletionGraceDays()],
+      );
+      if (!user) throw new NotFoundException('User not found');
+      if (!user.deleted_at) {
+        throw new BadRequestException('Account is not scheduled for deletion');
       }
+      if (user.purged_at || user.grace_expired) {
+        throw new GoneException('Account can no longer be restored');
+      }
+
+      await manager.query(`UPDATE users SET deleted_at = NULL WHERE id = $1`, [
+        user.id,
+      ]);
+    });
+  }
+
+  /** Purges every soft-deleted account whose grace period has ended. */
+  @Cron(CronExpression.EVERY_HOUR)
+  async purgeExpiredAccounts(): Promise<void> {
+    const users: { id: string }[] = await this.dataSource.query(
+      `SELECT id FROM users
+       WHERE deleted_at <= NOW() - $1::double precision * INTERVAL '1 day'
+         AND purged_at IS NULL`,
+      [this.deletionGraceDays()],
+    );
+    for (const { id } of users) {
+      try {
+        await this.purgeAccount(id);
+      } catch (error) {
+        this.logger.error(
+          `Failed to purge account ${id}`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      }
+    }
+  }
+
+  /**
+   * Removes the account's personal data. The anonymized user row stays so that
+   * other users' markets and predictions that reference it remain intact.
+   */
+  private async purgeAccount(userId: string): Promise<void> {
+    const filePaths: string[] = [];
+
+    await this.dataSource.transaction(async (manager) => {
+      const [user] = await manager.query(
+        `SELECT stellar_address, deleted_at, purged_at
+         FROM users WHERE id = $1 FOR UPDATE`,
+        [userId],
+      );
+      // Restored or already purged since it was selected
+      if (!user?.deleted_at || user.purged_at) return;
 
       // Collect export file paths before deleting job rows
       const jobs: { file_path: string | null }[] = await manager.query(
@@ -265,12 +351,12 @@ export class AccountService {
         userId,
       ]);
 
-      // Anonymize PII and soft-delete (sets deleted_at so JWT validate returns null)
+      // Anonymize PII; deleted_at stays set so the account remains blocked
       await manager.query(
         `UPDATE users
          SET email = NULL, username = NULL, avatar_url = NULL,
              ban_reason = NULL, banned_at = NULL, banned_by = NULL,
-             deleted_at = NOW()
+             purged_at = NOW()
          WHERE id = $1`,
         [userId],
       );

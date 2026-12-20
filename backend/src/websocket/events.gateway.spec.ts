@@ -1,6 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
-import { JwtService } from '@nestjs/jwt';
+import { JwtService, TokenExpiredError } from '@nestjs/jwt';
 import { EventsGateway } from './events.gateway';
 
 // ---------------------------------------------------------------------------
@@ -101,6 +101,7 @@ describe('EventsGateway', () => {
       const client = makeSocket({ handshake: { auth: {}, headers: {} } });
       await gateway.handleConnection(client);
       expect(client.emit).toHaveBeenCalledWith('error', {
+        code: 'TOKEN_MISSING',
         message: 'Unauthorized',
       });
       expect(client.disconnect).toHaveBeenCalledWith(true);
@@ -121,6 +122,7 @@ describe('EventsGateway', () => {
       });
       await gateway.handleConnection(client);
       expect(client.emit).toHaveBeenCalledWith('error', {
+        code: 'TOKEN_INVALID',
         message: 'Unauthorized',
       });
       expect(client.disconnect).toHaveBeenCalledWith(true);
@@ -253,6 +255,171 @@ describe('EventsGateway', () => {
       )?.[1]?.sessionId;
       expect(typeof sessionId).toBe('string');
       expect(sessionId.length).toBeGreaterThan(0);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // auth:refresh — token refresh handshake on reconnect
+  // -------------------------------------------------------------------------
+  describe('token refresh on reconnect', () => {
+    const MARKET = '11111111-1111-4111-8111-111111111111';
+
+    beforeEach(() => {
+      jwtService.verify.mockImplementation((token: string) => {
+        if (token === 'expired') {
+          throw new TokenExpiredError('jwt expired', new Date(0));
+        }
+        if (token === 'bad') throw new Error('invalid signature');
+        return {
+          sub: token,
+          stellar_address: token === 'other-user' ? 'GXYZ999' : 'GABC123',
+        };
+      });
+    });
+
+    const emitted = (client: any, event: string) =>
+      (client.emit as jest.Mock).mock.calls
+        .filter(([name]) => name === event)
+        .map(([, payload]) => payload);
+
+    const connect = async (id: string, auth: Record<string, unknown>) => {
+      const client = makeSocket({ id, handshake: { auth, headers: {} } });
+      await gateway.handleConnection(client);
+      return client;
+    };
+
+    /** Subscribes, drops the connection, and returns the session id. */
+    const dropSubscribedClient = async (): Promise<string> => {
+      const client = await connect('socket-1', { token: 'valid' });
+      await gateway.handleJoin(client, 'event:42');
+      await gateway.handleSubscribeMarket(client, MARKET);
+      // socket.io empties the socket's rooms before the disconnect event.
+      client.rooms.clear();
+      gateway.handleDisconnect(client);
+      return emitted(client, 'session')[0].sessionId;
+    };
+
+    it('asks for a refresh instead of dropping a client with an expired token', async () => {
+      const client = await connect('socket-2', { token: 'expired' });
+
+      expect(emitted(client, 'auth:expired')).toEqual([
+        expect.objectContaining({ code: 'TOKEN_EXPIRED' }),
+      ]);
+      expect(client.disconnect).not.toHaveBeenCalled();
+      expect(client.join).not.toHaveBeenCalled();
+
+      gateway.handleDisconnect(client);
+    });
+
+    it('restores the session when the refreshed token is valid', async () => {
+      const sessionId = await dropSubscribedClient();
+      const client = await connect('socket-2', { token: 'expired', sessionId });
+
+      await gateway.handleAuthRefresh(client, { token: 'valid' });
+
+      expect(client.userAddress).toBe('GABC123');
+      expect(client.join).toHaveBeenCalledWith('user:GABC123');
+      expect(emitted(client, 'auth:refreshed')).toEqual([{ sessionId }]);
+      expect(client.disconnect).not.toHaveBeenCalled();
+    });
+
+    it('preserves subscriptions across a successful refresh', async () => {
+      const sessionId = await dropSubscribedClient();
+      const client = await connect('socket-2', { token: 'expired', sessionId });
+
+      await gateway.handleAuthRefresh(client, { token: 'valid' });
+
+      expect(client._rooms.has('event:42')).toBe(true);
+      expect(client._rooms.has(`market:${MARKET}`)).toBe(true);
+
+      // And again on a later reconnect, without re-subscribing.
+      client.rooms.clear();
+      gateway.handleDisconnect(client);
+      const next = await connect('socket-3', { token: 'valid', sessionId });
+      expect(next._rooms.has('event:42')).toBe(true);
+      expect(next._rooms.has(`market:${MARKET}`)).toBe(true);
+    });
+
+    it('does not resume rooms the client had left', async () => {
+      const first = await connect('socket-1', { token: 'valid' });
+      await gateway.handleJoin(first, 'event:42');
+      await gateway.handleLeave(first, 'event:42');
+      gateway.handleDisconnect(first);
+      const { sessionId } = emitted(first, 'session')[0];
+
+      const client = await connect('socket-2', { token: 'valid', sessionId });
+
+      expect(client._rooms.has('event:42')).toBe(false);
+    });
+
+    it.each([
+      ['bad', 'TOKEN_INVALID', 'Refreshed token is invalid'],
+      ['expired', 'TOKEN_EXPIRED', 'Refreshed token is expired'],
+      [undefined, 'TOKEN_MISSING', 'Refreshed token is missing'],
+    ])(
+      'rejects a refresh with token %s as %s',
+      async (token, code, message) => {
+        const client = await connect('socket-2', { token: 'expired' });
+
+        await gateway.handleAuthRefresh(client, { token });
+
+        expect(client.emit).toHaveBeenCalledWith('error', { code, message });
+        expect(client.disconnect).toHaveBeenCalledWith(true);
+        expect(client.join).not.toHaveBeenCalled();
+      },
+    );
+
+    it("does not hand a different user another user's session", async () => {
+      const sessionId = await dropSubscribedClient();
+      const client = await connect('socket-2', { token: 'expired', sessionId });
+
+      await gateway.handleAuthRefresh(client, { token: 'other-user' });
+
+      expect(client._rooms.has('event:42')).toBe(false);
+      expect(emitted(client, 'auth:refreshed')[0].sessionId).not.toBe(
+        sessionId,
+      );
+    });
+
+    it('refuses subscriptions until the refresh completes', async () => {
+      const client = await connect('socket-2', { token: 'expired' });
+
+      await gateway.handleJoin(client, 'event:1');
+      await gateway.handleSubscribeMarket(client, MARKET);
+
+      expect(client.join).not.toHaveBeenCalled();
+      expect(client.emit).toHaveBeenCalledWith('error', {
+        code: 'AUTH_REFRESH_REQUIRED',
+        message: 'Unauthorized',
+      });
+
+      gateway.handleDisconnect(client);
+    });
+
+    it('disconnects when no refreshed token arrives in time', async () => {
+      jest.useFakeTimers();
+      const client = await connect('socket-2', { token: 'expired' });
+
+      jest.advanceTimersByTime(30_000);
+
+      expect(client.emit).toHaveBeenCalledWith(
+        'error',
+        expect.objectContaining({ code: 'AUTH_REFRESH_TIMEOUT' }),
+      );
+      expect(client.disconnect).toHaveBeenCalledWith(true);
+      jest.useRealTimers();
+    });
+
+    it('rejects refreshing a live connection with a token of another user', async () => {
+      const client = await connect('socket-1', { token: 'valid' });
+
+      await gateway.handleAuthRefresh(client, { token: 'other-user' });
+
+      expect(client.emit).toHaveBeenCalledWith(
+        'error',
+        expect.objectContaining({ code: 'TOKEN_USER_MISMATCH' }),
+      );
+      expect(client.disconnect).toHaveBeenCalledWith(true);
     });
   });
 

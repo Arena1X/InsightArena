@@ -1,4 +1,5 @@
 import {
+  Body,
   Controller,
   Delete,
   Get,
@@ -10,13 +11,20 @@ import {
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { createReadStream } from 'fs';
+import { AuthService } from '../auth/auth.service';
+import { VerifyChallengeDto } from '../auth/dto/verify-challenge.dto';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
+import { Public } from '../common/decorators/public.decorator';
+import { ThrottleTier } from '../common/decorators/throttle-tier.decorator';
 import { User } from '../users/entities/user.entity';
 import { AccountService } from './account.service';
 
 @Controller('account')
 export class AccountController {
-  constructor(private readonly accountService: AccountService) {}
+  constructor(
+    private readonly accountService: AccountService,
+    private readonly authService: AuthService,
+  ) {}
 
   @Post('export')
   requestExport(@CurrentUser() user: User) {
@@ -46,5 +54,25 @@ export class AccountController {
   @HttpCode(204)
   async deleteAccount(@CurrentUser() user: User): Promise<void> {
     await this.accountService.deleteAccount(user.id);
+  }
+
+  /**
+   * Restores a soft-deleted account within its grace period. Login is blocked
+   * for such accounts, so the caller proves ownership by signing a challenge
+   * from POST /auth/challenge instead of sending an access token.
+   */
+  @Public()
+  @ThrottleTier('auth')
+  @Post('restore')
+  @HttpCode(200)
+  async restoreAccount(
+    @Body() dto: VerifyChallengeDto,
+  ): Promise<{ restored: true }> {
+    this.authService.verifyWalletOwnership(
+      dto.stellar_address,
+      dto.signed_challenge,
+    );
+    await this.accountService.restoreAccount(dto.stellar_address);
+    return { restored: true };
   }
 }
