@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { NotificationsController } from './notifications.controller';
 import { NotificationsService } from './notifications.service';
@@ -33,9 +34,13 @@ describe('NotificationsController', () => {
           useValue: {
             findAllForUser: jest.fn(),
             markAsRead: jest.fn(),
-            markAllAsRead: jest.fn().mockResolvedValue({ unreadCount: 0 }),
+            markAllAsRead: jest
+              .fn()
+              .mockResolvedValue({ updated: 0, unreadCount: 0 }),
             markAllAsUnread: jest.fn().mockResolvedValue({ unreadCount: 0 }),
-            markMultipleAsRead: jest.fn().mockResolvedValue({ unreadCount: 0 }),
+            markMultipleAsRead: jest
+              .fn()
+              .mockResolvedValue({ updated: 0, unreadCount: 0 }),
             markMultipleAsUnread: jest
               .fn()
               .mockResolvedValue({ unreadCount: 0 }),
@@ -149,14 +154,14 @@ describe('NotificationsController', () => {
     it('should return unreadCount from service', async () => {
       const spy = jest
         .spyOn(service, 'markAllAsRead')
-        .mockResolvedValue({ unreadCount: 0 });
+        .mockResolvedValue({ updated: 4, unreadCount: 0 });
 
       const result = await controller.markAllAsRead(mockUser as User);
 
       expect(spy).toHaveBeenCalledWith(
         'GBRPYHIL2CI3WHZDTOOQFC6EB4RRJC3XNRBF7XN',
       );
-      expect(result).toEqual({ unreadCount: 0 });
+      expect(result).toEqual({ updated: 4, unreadCount: 0 });
     });
   });
 
@@ -179,7 +184,7 @@ describe('NotificationsController', () => {
     it('should call service markMultipleAsRead with ids and return unreadCount', async () => {
       const spy = jest
         .spyOn(service, 'markMultipleAsRead')
-        .mockResolvedValue({ unreadCount: 3 });
+        .mockResolvedValue({ updated: 2, unreadCount: 3 });
 
       const dto = { notificationIds: [1, 2, 3] };
       const result = await controller.markMultipleAsRead(mockUser as User, dto);
@@ -188,13 +193,13 @@ describe('NotificationsController', () => {
         'GBRPYHIL2CI3WHZDTOOQFC6EB4RRJC3XNRBF7XN',
         [1, 2, 3],
       );
-      expect(result).toEqual({ unreadCount: 3 });
+      expect(result).toEqual({ updated: 2, unreadCount: 3 });
     });
 
     it('should handle empty notificationIds array', async () => {
       const spy = jest
         .spyOn(service, 'markMultipleAsRead')
-        .mockResolvedValue({ unreadCount: 5 });
+        .mockResolvedValue({ updated: 0, unreadCount: 5 });
 
       const dto = { notificationIds: [] };
       const result = await controller.markMultipleAsRead(mockUser as User, dto);
@@ -203,8 +208,32 @@ describe('NotificationsController', () => {
         'GBRPYHIL2CI3WHZDTOOQFC6EB4RRJC3XNRBF7XN',
         [],
       );
-      expect(result).toEqual({ unreadCount: 5 });
+      expect(result).toEqual({ updated: 0, unreadCount: 5 });
     });
+
+    it('should mark every notification when all is true', async () => {
+      const spy = jest
+        .spyOn(service, 'markAllAsRead')
+        .mockResolvedValue({ updated: 7, unreadCount: 0 });
+
+      const result = await controller.markMultipleAsRead(mockUser as User, {
+        all: true,
+      });
+
+      expect(spy).toHaveBeenCalledWith(
+        'GBRPYHIL2CI3WHZDTOOQFC6EB4RRJC3XNRBF7XN',
+      );
+      expect(result).toEqual({ updated: 7, unreadCount: 0 });
+    });
+
+    it.each([{}, { all: false }, { all: true, notificationIds: [1] }])(
+      'should reject the ambiguous body %j',
+      async (dto) => {
+        await expect(
+          controller.markMultipleAsRead(mockUser as User, dto),
+        ).rejects.toThrow(BadRequestException);
+      },
+    );
   });
 
   describe('markMultipleAsUnread', () => {

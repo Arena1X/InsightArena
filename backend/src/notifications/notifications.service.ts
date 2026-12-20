@@ -11,9 +11,16 @@ import {
   NotificationCategoryPreference,
   NotificationCategory,
 } from './entities/notification-category-preference.entity';
+import { NotificationChannelPreference } from './entities/notification-channel-preference.entity';
 import { NotificationBroadcasterService } from '../websocket/notification-broadcaster.service';
 import { UpdateCategoryPreferenceDto } from './dto/update-category-preference.dto';
 import { CategoryPreferenceResponseDto } from './dto/category-preference-response.dto';
+import { ChannelPreferenceDto } from './dto/channel-preference.dto';
+import {
+  CATEGORY_CHANNEL_COLUMN,
+  categoryForType,
+  isChannelEnabled,
+} from './channel-preferences';
 
 // ---------------------------------------------------------------------------
 // Pending-bucket type (in-memory, per HOURLY/DAILY users)
@@ -73,6 +80,8 @@ export class NotificationsService {
     private readonly preferencesRepository: Repository<NotificationPreference>,
     @InjectRepository(NotificationCategoryPreference)
     private readonly categoryPreferencesRepository: Repository<NotificationCategoryPreference>,
+    @InjectRepository(NotificationChannelPreference)
+    private readonly channelPreferencesRepository: Repository<NotificationChannelPreference>,
     private readonly notificationBroadcaster: NotificationBroadcasterService,
   ) {}
 
@@ -112,17 +121,27 @@ export class NotificationsService {
     data?: Record<string, unknown>,
     /**
      * Optional userId (UUID). When provided the method looks up the user's
-     * notification preferences and applies frequency/quiet-hours rules.
+     * notification preferences, applies frequency/quiet-hours rules, and
+     * hides the notification when the in-app channel is off for its type.
      * When omitted the original instant-delivery behaviour is preserved.
      */
     userId?: string,
   ): Promise<Notification> {
+    const inApp =
+      !userId ||
+      (await this.isChannelEnabledForUser(
+        userId,
+        type,
+        NotificationChannel.IN_APP,
+      ));
+
     const notification = this.notificationsRepository.create({
       user_address: userAddress,
       type,
       title,
       message,
       data: data ?? null,
+      in_app: inApp,
     });
     const saved = await this.notificationsRepository.save(notification);
 
@@ -131,6 +150,9 @@ export class NotificationsService {
       this.deliverInstant(userAddress, saved);
       return saved;
     }
+
+    // Kept for email digests only — nothing to deliver in-app
+    if (!inApp) return saved;
 
     const pref = await this.getPreference(userId, NotificationChannel.IN_APP);
 
@@ -231,7 +253,10 @@ export class NotificationsService {
     const take = Math.min(limit, 100);
     const skip = (page - 1) * take;
 
-    const where: Record<string, unknown> = { user_address: userAddress };
+    const where: Record<string, unknown> = {
+      user_address: userAddress,
+      in_app: true,
+    };
     if (readFilter !== undefined) {
       where.read = readFilter;
     }
@@ -246,9 +271,7 @@ export class NotificationsService {
       take,
     });
 
-    const unreadCount = await this.notificationsRepository.count({
-      where: { user_address: userAddress, read: false },
-    });
+    const unreadCount = await this.getUnreadCount(userAddress);
 
     return { data, total, page, limit: take, unreadCount };
   }
@@ -266,29 +289,42 @@ export class NotificationsService {
     this.notificationBroadcaster.broadcastNotificationRead(userAddress, id);
   }
 
-  async markAllAsRead(userAddress: string): Promise<{ unreadCount: number }> {
-    await this.notificationsRepository.update(
-      { user_address: userAddress, read: false },
+  async markAllAsRead(
+    userAddress: string,
+  ): Promise<{ updated: number; unreadCount: number }> {
+    const result = await this.notificationsRepository.update(
+      { user_address: userAddress, read: false, in_app: true },
       { read: true },
     );
 
     const unreadCount = await this.getUnreadCount(userAddress);
-    return { unreadCount };
+    return { updated: result.affected ?? 0, unreadCount };
   }
 
+  /**
+   * Marks the given notifications as read. IDs that are already read or that
+   * belong to another user are ignored and not counted in `updated`.
+   */
   async markMultipleAsRead(
     userAddress: string,
     notificationIds: number[],
-  ): Promise<{ unreadCount: number }> {
+  ): Promise<{ updated: number; unreadCount: number }> {
+    let updated = 0;
     if (notificationIds.length > 0) {
-      await this.notificationsRepository.update(
-        { user_address: userAddress, id: In(notificationIds) },
+      const result = await this.notificationsRepository.update(
+        {
+          user_address: userAddress,
+          id: In(notificationIds),
+          read: false,
+          in_app: true,
+        },
         { read: true },
       );
+      updated = result.affected ?? 0;
     }
 
     const unreadCount = await this.getUnreadCount(userAddress);
-    return { unreadCount };
+    return { updated, unreadCount };
   }
 
   async markAllAsUnread(userAddress: string): Promise<{ unreadCount: number }> {
@@ -330,7 +366,7 @@ export class NotificationsService {
 
   async getUnreadCount(userAddress: string): Promise<number> {
     return this.notificationsRepository.count({
-      where: { user_address: userAddress, read: false },
+      where: { user_address: userAddress, read: false, in_app: true },
     });
   }
 
@@ -360,6 +396,59 @@ export class NotificationsService {
     pref.quietHours = quietHours !== undefined ? quietHours : pref.quietHours;
 
     return this.preferencesRepository.save(pref);
+  }
+
+  // -------------------------------------------------------------------------
+  // Per-type, per-channel preferences
+  // -------------------------------------------------------------------------
+
+  /**
+   * Effective on/off state of every (type, channel) pair for the user. Pairs
+   * they have never set report the defaults in DEFAULT_CHANNEL_ENABLED.
+   */
+  async getChannelPreferences(userId: string): Promise<ChannelPreferenceDto[]> {
+    const [channelPrefs, categoryPrefs] = await Promise.all([
+      this.channelPreferencesRepository.find({ where: { userId } }),
+      this.categoryPreferencesRepository.find({ where: { userId } }),
+    ]);
+
+    return Object.values(NotificationType).flatMap((type) =>
+      Object.values(NotificationChannel).map((channel) => ({
+        type,
+        channel,
+        enabled: isChannelEnabled(type, channel, channelPrefs, categoryPrefs),
+      })),
+    );
+  }
+
+  async setChannelPreference(
+    userId: string,
+    { type, channel, enabled }: ChannelPreferenceDto,
+  ): Promise<ChannelPreferenceDto> {
+    await this.channelPreferencesRepository.upsert(
+      { userId, type, channel, enabled },
+      ['userId', 'type', 'channel'],
+    );
+    return { type, channel, enabled };
+  }
+
+  async isChannelEnabledForUser(
+    userId: string,
+    type: string,
+    channel: NotificationChannel,
+  ): Promise<boolean> {
+    const category = categoryForType(type);
+    const [channelPrefs, categoryPrefs] = await Promise.all([
+      this.channelPreferencesRepository.find({
+        where: { userId, type: type as NotificationType, channel },
+      }),
+      category
+        ? this.categoryPreferencesRepository.find({
+            where: { userId, category },
+          })
+        : [],
+    ]);
+    return isChannelEnabled(type, channel, channelPrefs, categoryPrefs);
   }
 
   // -------------------------------------------------------------------------
@@ -426,6 +515,19 @@ export class NotificationsService {
     if (dto.push !== undefined) pref.push = dto.push;
 
     const saved = await this.categoryPreferencesRepository.save(pref);
+
+    // Per-channel preferences take precedence, so drop the ones this update
+    // replaces — otherwise the new category toggles would have no effect.
+    const replacedChannels = Object.values(NotificationChannel).filter(
+      (channel) => dto[CATEGORY_CHANNEL_COLUMN[channel]] !== undefined,
+    );
+    if (replacedChannels.length > 0) {
+      await this.channelPreferencesRepository.delete({
+        userId,
+        type: dto.category as string as NotificationType,
+        channel: In(replacedChannels),
+      });
+    }
 
     return {
       id: saved.id,

@@ -15,6 +15,8 @@ import {
   NotificationCategoryPreference,
   NotificationCategory,
 } from './entities/notification-category-preference.entity';
+import { NotificationChannelPreference } from './entities/notification-channel-preference.entity';
+import { NotificationChannel } from './entities/notification-preference.entity';
 import { EmailService } from './email.service';
 
 describe('DigestService', () => {
@@ -24,6 +26,7 @@ describe('DigestService', () => {
   let notificationRepo: Repository<Notification>;
   let digestStateRepo: Repository<NotificationDigestState>;
   let categoryPreferencesRepo: Repository<NotificationCategoryPreference>;
+  let channelPreferencesRepo: Repository<NotificationChannelPreference>;
   let emailService: EmailService;
   let config: ConfigService;
 
@@ -90,6 +93,11 @@ describe('DigestService', () => {
             find: jest.fn().mockResolvedValue([]),
           },
         },
+          provide: getRepositoryToken(NotificationChannelPreference),
+          useValue: {
+            find: jest.fn().mockResolvedValue([]),
+          },
+        },
         {
           provide: EmailService,
           useValue: {
@@ -119,6 +127,9 @@ describe('DigestService', () => {
     categoryPreferencesRepo = module.get<
       Repository<NotificationCategoryPreference>
     >(getRepositoryToken(NotificationCategoryPreference));
+    channelPreferencesRepo = module.get<
+      Repository<NotificationChannelPreference>
+    >(getRepositoryToken(NotificationChannelPreference));
     emailService = module.get<EmailService>(EmailService);
     config = module.get<ConfigService>(ConfigService);
 
@@ -531,6 +542,41 @@ describe('DigestService', () => {
       expect(emailService.queueEmail).not.toHaveBeenCalled();
       expect(digestStateRepo.save).not.toHaveBeenCalled();
     });
+
+    it.each([
+      [false, 0],
+      [true, 1],
+    ])(
+      'honours the per-channel email preference (enabled=%s)',
+      async (enabled, emails) => {
+        jest
+          .spyOn(prefsRepo, 'find')
+          .mockResolvedValue([mockPref as UserPreferences]);
+        jest.spyOn(notificationRepo, 'find').mockResolvedValue([
+          {
+            ...mockNotification,
+            type: 'event_created',
+            in_app: false,
+          } as Notification,
+        ]);
+        jest.spyOn(channelPreferencesRepo, 'find').mockResolvedValue([
+          {
+            userId: 'user-1',
+            type: 'event_created',
+            channel: NotificationChannel.EMAIL,
+            enabled,
+          } as NotificationChannelPreference,
+        ]);
+
+        await service.sendDailyDigests(
+          new Date('2024-01-15T08:00:00Z'),
+          'UTC',
+          8,
+        );
+
+        expect(emailService.queueEmail).toHaveBeenCalledTimes(emails);
+      },
+    );
 
     it('skips a user with no stored email', async () => {
       jest

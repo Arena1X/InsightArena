@@ -50,6 +50,13 @@ export class Notification {
   @Column({ type: 'boolean', default: false })
   read: boolean;
 
+  /**
+   * False when the user turned the in-app channel off for this type: the row
+   * is then hidden from their list and only feeds email digests.
+   */
+  @Column({ type: 'boolean', default: true })
+  in_app: boolean;
+
   @CreateDateColumn({ type: 'timestamp' })
   created_at: Date;
 

@@ -251,6 +251,11 @@ export class AccountService {
         userId,
       ]);
 
+      await manager.query(
+        `DELETE FROM notification_channel_preferences WHERE "userId" = $1`,
+        [userId],
+      );
+
       // Delete address-indexed personal data
       await manager.query(`DELETE FROM notifications WHERE user_address = $1`, [
         user.stellar_address,

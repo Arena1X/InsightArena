@@ -194,6 +194,7 @@ describe('AccountService — account deletion cascade (#1833)', () => {
         .mockResolvedValueOnce(undefined) // delete follows (following)
         .mockResolvedValueOnce(undefined) // delete API keys
         .mockResolvedValueOnce(undefined) // delete notification preferences
+        .mockResolvedValueOnce(undefined) // delete notification channel preferences
         .mockResolvedValueOnce(undefined) // delete notifications
         .mockResolvedValueOnce(undefined) // delete notification digest state
         .mockResolvedValueOnce(undefined) // delete data export jobs
@@ -238,6 +239,7 @@ describe('AccountService — account deletion cascade (#1833)', () => {
         .mockResolvedValueOnce(undefined) // delete follows (following)
         .mockResolvedValueOnce(undefined) // delete API keys
         .mockResolvedValueOnce(undefined) // delete notification preferences
+        .mockResolvedValueOnce(undefined) // delete notification channel preferences
         .mockResolvedValueOnce(undefined) // delete notifications
         .mockResolvedValueOnce(undefined) // delete notification digest state
         .mockResolvedValueOnce(undefined) // delete data export jobs

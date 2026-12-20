@@ -11,6 +11,7 @@ import {
 import { User } from '../users/entities/user.entity';
 import { UserPreferences } from '../users/entities/user-preferences.entity';
 import { NotificationCategoryPreference } from './entities/notification-category-preference.entity';
+import { NotificationChannelPreference } from './entities/notification-channel-preference.entity';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -187,7 +188,11 @@ describe('EmailService — deliverEmailWithRetry', () => {
         },
         {
           provide: getRepositoryToken(NotificationCategoryPreference),
-          useValue: { findOne: jest.fn() },
+          useValue: { find: jest.fn().mockResolvedValue([]) },
+        },
+        {
+          provide: getRepositoryToken(NotificationChannelPreference),
+          useValue: { find: jest.fn().mockResolvedValue([]) },
         },
       ],
     }).compile();
@@ -372,7 +377,11 @@ describe('EmailService — queueing and preferences', () => {
         },
         {
           provide: getRepositoryToken(NotificationCategoryPreference),
-          useValue: { findOne: jest.fn() },
+          useValue: { find: jest.fn().mockResolvedValue([]) },
+        },
+        {
+          provide: getRepositoryToken(NotificationChannelPreference),
+          useValue: { find: jest.fn().mockResolvedValue([]) },
         },
       ],
     }).compile();
