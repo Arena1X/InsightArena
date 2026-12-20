@@ -389,6 +389,52 @@ describe('RateLimitService', () => {
     });
   });
 
+  describe('API key limits', () => {
+    beforeEach(() => {
+      throttlerStorage.increment.mockResolvedValue({
+        totalHits: 5,
+        timeToExpire: 42,
+        isBlocked: false,
+        timeToBlockExpire: 0,
+      });
+    });
+
+    it('should give a key with a higher override the higher limit', async () => {
+      const result = await service.consumeForApiKey({
+        id: 'key-1',
+        rate_limit: 1000,
+      });
+
+      expect(result).toMatchObject({
+        limit: 1000,
+        remaining: 995,
+        resetSeconds: 42,
+        isBlocked: false,
+      });
+      expect(throttlerStorage.increment).toHaveBeenCalledWith(
+        'throttle:default:api-key:key-1',
+        60_000,
+        1000,
+        60_000,
+        'default',
+      );
+    });
+
+    it('should fall back to the default tier without an override', async () => {
+      const result = await service.consumeForApiKey({
+        id: 'key-1',
+        rate_limit: null,
+      });
+
+      expect(result.limit).toBe(100);
+      expect(result.remaining).toBe(95);
+    });
+
+    it('should never lower the limit below the default tier', () => {
+      expect(service.resolveApiKeyLimit({ rate_limit: 10 })).toBe(100);
+    });
+  });
+
   describe('tier configuration', () => {
     it('should have default tier config', async () => {
       throttlerStorage.increment.mockResolvedValue({

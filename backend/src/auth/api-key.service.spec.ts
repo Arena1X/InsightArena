@@ -140,6 +140,7 @@ describe('ApiKeyService', () => {
         userId: 'user123',
         name: 'My Key',
         scopes: ['read:markets'],
+        rate_limit: 1000,
         expires_at: null,
         revoked_at: null,
         rotated_at: null,
@@ -168,6 +169,7 @@ describe('ApiKeyService', () => {
           userId: 'user123',
           name: existing.name,
           scopes: existing.scopes,
+          rate_limit: existing.rate_limit,
         }),
       );
       expect(result.id).toBe(replacement.id);
@@ -319,6 +321,25 @@ describe('ApiKeyService', () => {
       const validated = await service.validateKey(rotateResult.key);
       expect(validated.userId).toBe(existing.userId);
       expect(validated.scopes).toEqual(existing.scopes);
+    });
+  });
+
+  describe('setRateLimit', () => {
+    it.each([1000, null])('should store %s as the override', async (limit) => {
+      repository.findOne.mockResolvedValue({ id: 'key123', rate_limit: 500 });
+      repository.save.mockImplementation((key: ApiKey) => Promise.resolve(key));
+
+      const result = await service.setRateLimit('key123', limit);
+
+      expect(result.rate_limit).toBe(limit);
+    });
+
+    it('should throw NotFoundException for an unknown key', async () => {
+      repository.findOne.mockResolvedValue(null);
+
+      await expect(service.setRateLimit('missing', 1000)).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 

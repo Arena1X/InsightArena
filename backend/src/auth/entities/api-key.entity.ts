@@ -44,6 +44,13 @@ export class ApiKey {
   @Column({ type: 'text', array: true, default: () => "'{}'::text[]" })
   scopes: string[];
 
+  /**
+   * Optional per-key request ceiling for the default rate-limit window.
+   * Null means the default tier applies. Granted by admins only.
+   */
+  @Column({ name: 'rate_limit', type: 'int', nullable: true })
+  rate_limit: number | null;
+
   /** Optional expiry date — null means the key never expires */
   @Column({ name: 'expires_at', type: 'timestamptz', nullable: true })
   expires_at: Date | null;

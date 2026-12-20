@@ -78,6 +78,13 @@ export class ApiKeyListItemDto {
   })
   replaced_by_id: string | null;
 
+  @ApiPropertyOptional({
+    nullable: true,
+    type: Number,
+    description: 'Rate-limit override; null when the default tier applies',
+  })
+  rate_limit?: number | null;
+
   @ApiProperty()
   created_at: Date;
 }

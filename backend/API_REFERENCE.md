@@ -713,8 +713,10 @@ Query parameters:
 - `status` (`open`, `resolved`, `cancelled`)
 - `is_public` (`true` or `false`)
 - `search` (string)
+- `pagination` (`offset` or `cursor`; default: `cursor` when `cursor` is sent, otherwise `offset`)
+- `cursor` (string, the `nextCursor` of the previous page)
 
-Success response:
+Success response (offset mode, featured markets first):
 - `200 OK`
 ```json
 {
@@ -725,8 +727,21 @@ Success response:
 }
 ```
 
+Success response (cursor mode, newest first):
+- `200 OK`
+```json
+{
+  "data": [/* market list objects */],
+  "limit": number,
+  "nextCursor": "string | null",
+  "hasMore": boolean
+}
+```
+
+Start with `?pagination=cursor`, then pass `nextCursor` as `cursor` with the same filters until it is `null`. Cursors are opaque and expire after 24 hours.
+
 Error responses:
-- `400` on invalid query values
+- `400` on invalid query values, or an invalid or expired cursor
 - `500` on server error
 
 Example curl:
@@ -940,6 +955,8 @@ curl http://localhost:3000/api/v1/markets/templates
 One-line description: Retrieve a market by ID or on-chain ID.
 
 Auth required: No
+
+Responses carry an `ETag`. Send it back as `If-None-Match` to get `304 Not Modified` with no body when the market is unchanged.
 
 Request body: none
 

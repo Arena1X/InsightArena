@@ -136,10 +136,15 @@ export class PredictionsService {
       );
     }
 
-    // Check for existing prediction with the same clientIdempotencyKey
-    // If found, return it to support safe retries
+    // Check for this user's existing prediction with the same clientIdempotencyKey
+    // If found, return it to support safe retries. Scoped to the user and market
+    // so a key can never surface another user's (or market's) prediction.
     const existingByKey = await this.predictionsRepository.findOne({
-      where: { clientIdempotencyKey: dto.clientIdempotencyKey },
+      where: {
+        clientIdempotencyKey: dto.clientIdempotencyKey,
+        user: { id: user.id },
+        market: { id: market.id },
+      },
       relations: ['market'],
     });
     if (existingByKey) {
@@ -319,13 +324,14 @@ export class PredictionsService {
       existingPredictions.map((prediction) => prediction.market.id),
     );
 
-    // Check for existing predictions with the same clientIdempotencyKeys
+    // Check for this user's existing predictions with the same clientIdempotencyKeys
     const idempotencyKeys = items.map((item) => item.clientIdempotencyKey);
     const existingByKey =
       idempotencyKeys.length > 0
         ? await this.predictionsRepository.find({
             where: {
               clientIdempotencyKey: In(idempotencyKeys),
+              user: { id: user.id },
             },
           })
         : [];
