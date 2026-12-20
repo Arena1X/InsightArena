@@ -7,15 +7,29 @@
  *  3. Clear resets the filter and the URL.
  */
 
-import { fireEvent, render, screen, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import MarketsPage from "./page";
+
+const { mockGetMarkets } = vi.hoisted(() => ({
+  mockGetMarkets: vi.fn(
+    async (_url: string, _options?: { signal?: AbortSignal }) =>
+      [] as Array<{
+        id: string;
+        title: string;
+        category: string;
+        probability: number;
+        totalStaked: number;
+        closeAt: string;
+        status: string;
+      }>,
+  ),
+}));
 
 let mockSearch = "";
 const mockPush = vi.fn();
 let mockIsLoadingMore = false;
-const mockGetMarkets = vi.fn(async (_url: string) => mockMarkets);
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: mockPush, replace: vi.fn() }),
@@ -163,6 +177,7 @@ describe("MarketsPage category chips", () => {
     expect(mockGetMarkets).toHaveBeenNthCalledWith(
       2,
       "/markets?page=1&limit=12",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(
       screen.getByText("You've reached the end of the list"),
@@ -216,5 +231,213 @@ describe("MarketsPage category chips", () => {
     expect(
       screen.queryByRole("button", { name: /clear category filters/i }),
     ).not.toBeInTheDocument();
+  });
+});
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe("MarketsPage debounced search", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mockPush.mockClear();
+    mockSearch = "";
+    mockIsLoadingMore = false;
+    mockGetMarkets.mockReset();
+    mockGetMarkets.mockImplementation(async () => mockMarkets);
+    sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function renderLoadedPage() {
+    render(<MarketsPage />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Bitcoin above $100k?")).toBeInTheDocument();
+    mockGetMarkets.mockClear();
+  }
+
+  it("fires at most one query per debounce window while typing and shows a subtle searching indicator", async () => {
+    await renderLoadedPage();
+
+    const deferred = createDeferred<typeof mockMarkets>();
+    mockGetMarkets.mockImplementationOnce(() => deferred.promise);
+
+    const input = screen.getByRole("textbox", { name: /search markets/i });
+
+    // Rapid keystrokes within a single 300ms debounce window
+    fireEvent.change(input, { target: { value: "b" } });
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    fireEvent.change(input, { target: { value: "bi" } });
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    fireEvent.change(input, { target: { value: "bit" } });
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    fireEvent.change(input, { target: { value: "bitcoin" } });
+
+    // Still inside the debounce window: no API call yet, subtle indicator visible
+    expect(mockGetMarkets).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("status", { name: /searching markets/i }),
+    ).toBeInTheDocument();
+
+    // Advance past the 300ms debounce window
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+      await Promise.resolve();
+    });
+
+    // Exactly one query fired for the entire burst
+    expect(mockGetMarkets).toHaveBeenCalledTimes(1);
+    expect(mockGetMarkets).toHaveBeenCalledWith(
+      "/markets?page=0&limit=12&search=bitcoin",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(
+      screen.getByRole("status", { name: /searching markets/i }),
+    ).toBeInTheDocument();
+
+    // Resolve the search response
+    await act(async () => {
+      deferred.resolve([mockMarkets[0]]);
+      await Promise.resolve();
+    });
+
+    expect(visibleTitles()).toEqual(["Bitcoin above $100k?"]);
+    expect(
+      screen.queryByRole("status", { name: /searching markets/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("cancels and ignores a superseded in-flight request when input changes", async () => {
+    await renderLoadedPage();
+
+    const firstDeferred = createDeferred<typeof mockMarkets>();
+    const secondDeferred = createDeferred<typeof mockMarkets>();
+    const signals: Array<AbortSignal | undefined> = [];
+
+    mockGetMarkets
+      .mockImplementationOnce((_url, options) => {
+        signals.push(options?.signal);
+        return firstDeferred.promise;
+      })
+      .mockImplementationOnce((_url, options) => {
+        signals.push(options?.signal);
+        return secondDeferred.promise;
+      });
+
+    const input = screen.getByRole("textbox", { name: /search markets/i });
+
+    // Start first query ("bitcoin")
+    fireEvent.change(input, { target: { value: "bitcoin" } });
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+      await Promise.resolve();
+    });
+
+    expect(mockGetMarkets).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    // User changes input while first request is still in flight
+    fireEvent.change(input, { target: { value: "sports" } });
+
+    // In-flight request is aborted immediately on input change
+    expect(signals[0]?.aborted).toBe(true);
+
+    // Even if the superseded request later resolves with stale data, it is ignored
+    await act(async () => {
+      firstDeferred.resolve([
+        {
+          ...mockMarkets[0],
+          id: "stale-1",
+          title: "Stale Bitcoin Result",
+        },
+      ]);
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("Stale Bitcoin Result")).not.toBeInTheDocument();
+
+    // Debounce completes for the new query ("sports")
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+      await Promise.resolve();
+    });
+
+    expect(mockGetMarkets).toHaveBeenCalledTimes(2);
+    expect(mockGetMarkets).toHaveBeenLastCalledWith(
+      "/markets?page=0&limit=12&search=sports",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(signals[1]?.aborted).toBe(false);
+
+    await act(async () => {
+      secondDeferred.resolve([mockMarkets[1]]);
+      await Promise.resolve();
+    });
+
+    expect(visibleTitles()).toEqual(["Champions League winner"]);
+  });
+
+  it("ensures the latest input always wins even when responses resolve out of order", async () => {
+    await renderLoadedPage();
+
+    const firstDeferred = createDeferred<typeof mockMarkets>();
+    const secondDeferred = createDeferred<typeof mockMarkets>();
+
+    mockGetMarkets
+      .mockImplementationOnce(() => firstDeferred.promise)
+      .mockImplementationOnce(() => secondDeferred.promise);
+
+    const input = screen.getByRole("textbox", { name: /search markets/i });
+
+    // Fire first query ("crypto")
+    fireEvent.change(input, { target: { value: "crypto" } });
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+      await Promise.resolve();
+    });
+
+    // Fire second query ("finance")
+    fireEvent.change(input, { target: { value: "finance" } });
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+      await Promise.resolve();
+    });
+
+    // Latest query ("finance") resolves first
+    await act(async () => {
+      secondDeferred.resolve([mockMarkets[2]]);
+      await Promise.resolve();
+    });
+    expect(visibleTitles()).toEqual(["Fed rate cut in March?"]);
+
+    // Older query ("crypto") resolves later and must not overwrite the latest results
+    await act(async () => {
+      firstDeferred.resolve([mockMarkets[0]]);
+      await Promise.resolve();
+    });
+    expect(visibleTitles()).toEqual(["Fed rate cut in March?"]);
   });
 });

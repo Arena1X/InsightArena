@@ -38,10 +38,30 @@ interface Market {
 const CATEGORIES = ["Sports", "Finance", "Crypto", "Politics", "Tech"];
 const STATUSES = ["All", "active", "upcoming", "closed"];
 const PAGE_SIZE = 12;
+const SEARCH_DEBOUNCE_MS = 300;
 const SCROLL_POSITION_KEY = "markets_scroll_position";
 
 function isValidSortKey(value: string | null): value is MarketSortKey {
   return MARKET_SORT_OPTIONS.some((option) => option.key === value);
+}
+
+function buildMarketsUrl(pageNum: number, query: string): string {
+  const params = new URLSearchParams({
+    page: String(pageNum),
+    limit: String(PAGE_SIZE),
+  });
+  const trimmed = query.trim();
+  if (trimmed) {
+    params.set("search", trimmed);
+  }
+  return `/markets?${params.toString()}`;
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === "AbortError") ||
+    (error instanceof Error && error.name === "AbortError")
+  );
 }
 
 export default function MarketsPage() {
@@ -74,13 +94,22 @@ export default function MarketsPage() {
   const [searchQuery, setSearchQuery] = useState<string>(
     searchParams.get("q") || "",
   );
-  const debouncedSearch = useDebounce(searchQuery, 300);
+  const debouncedSearch = useDebounce(searchQuery, SEARCH_DEBOUNCE_MS);
+  const normalizedSearch = debouncedSearch.trim();
+  const [isSearching, setIsSearching] = useState(false);
+  const [refetchTick, setRefetchTick] = useState(0);
   const [viewMode, setViewMode] = useState<"all" | "favorites">(
     searchParams.get("view") === "favorites" ? "favorites" : "all",
   );
 
+  const hasLoadedInitialRef = useRef(false);
+  const activeControllerRef = useRef<AbortController | null>(null);
+  const activeRequestIdRef = useRef(0);
+  const abortedSearchRef = useRef<string | null>(null);
+
   const categoryParam = searchParams.get("category");
   const previousCategoryParam = useRef(categoryParam);
+  const lastPushedQueryRef = useRef(searchParams.toString());
 
   useEffect(() => {
     const categoriesFromUrl = parseCategoriesParam(categoryParam, CATEGORIES);
@@ -104,12 +133,27 @@ export default function MarketsPage() {
     };
   }, []);
 
-  // Fetch markets (initial + paginated)
-  const fetchMarketsPage = useCallback(async (pageNum: number) => {
+  // Fetch markets (initial + search + paginated)
+  const fetchMarketsPage = useCallback(async (pageNum: number, query: string) => {
+    activeControllerRef.current?.abort();
+    const controller = new AbortController();
+    activeControllerRef.current = controller;
+    const requestId = ++activeRequestIdRef.current;
+
+    if (pageNum === 0 && hasLoadedInitialRef.current) {
+      setIsSearching(true);
+    }
+
     try {
       const data = await apiClient.get<Market[]>(
-        `/markets?page=${pageNum}&limit=${PAGE_SIZE}`,
+        buildMarketsUrl(pageNum, query),
+        { signal: controller.signal },
       );
+
+      if (controller.signal.aborted || requestId !== activeRequestIdRef.current) {
+        return;
+      }
+
       const newMarkets = data || [];
 
       if (pageNum === 0) {
@@ -125,27 +169,64 @@ export default function MarketsPage() {
       setHasMoreState(newMarkets.length === PAGE_SIZE);
       setError(null);
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        requestId !== activeRequestIdRef.current ||
+        isAbortError(err)
+      ) {
+        return;
+      }
       const errorMessage =
         err instanceof ApiError ? err.message : "An unexpected error occurred";
       setError(errorMessage);
       setHasMoreState(false);
+    } finally {
+      if (requestId === activeRequestIdRef.current) {
+        if (activeControllerRef.current === controller) {
+          activeControllerRef.current = null;
+        }
+        if (!hasLoadedInitialRef.current) {
+          hasLoadedInitialRef.current = true;
+          setLoading(false);
+        }
+        setIsSearching(false);
+      }
     }
   }, []);
 
-  // Initial fetch
+  // Cancel any in-flight market request immediately when search input changes
   useEffect(() => {
-    setLoading(true);
+    if (searchQuery.trim() !== normalizedSearch) {
+      if (activeControllerRef.current) {
+        activeControllerRef.current.abort();
+        activeControllerRef.current = null;
+        abortedSearchRef.current = normalizedSearch;
+      }
+      setIsSearching(false);
+    } else if (abortedSearchRef.current !== null) {
+      const abortedFor = abortedSearchRef.current;
+      abortedSearchRef.current = null;
+      if (abortedFor === normalizedSearch) {
+        setRefetchTick((tick) => tick + 1);
+      }
+    }
+  }, [searchQuery, normalizedSearch]);
+
+  // Initial fetch & debounced search fetch
+  useEffect(() => {
     setPage(0);
-    setMarkets([]);
     setHasMoreState(true);
+    if (!hasLoadedInitialRef.current) {
+      setLoading(true);
+      setMarkets([]);
+    }
 
-    const fetchInitial = async () => {
-      await fetchMarketsPage(0);
-      setLoading(false);
+    void fetchMarketsPage(0, normalizedSearch);
+
+    return () => {
+      activeControllerRef.current?.abort();
     };
-
-    fetchInitial();
-  }, [fetchMarketsPage]);
+  }, [fetchMarketsPage, normalizedSearch, refetchTick]);
 
   // Restore scroll position after markets are loaded (e.g. returning via back navigation)
   useEffect(() => {
@@ -163,8 +244,8 @@ export default function MarketsPage() {
   const handleLoadMore = useCallback(async () => {
     const nextPage = page + 1;
     setPage(nextPage);
-    await fetchMarketsPage(nextPage);
-  }, [page, fetchMarketsPage]);
+    await fetchMarketsPage(nextPage, normalizedSearch);
+  }, [page, fetchMarketsPage, normalizedSearch]);
 
   const {
     observerTarget,
@@ -173,7 +254,7 @@ export default function MarketsPage() {
     announcement,
   } = useInfiniteScroll({
     onLoadMore: handleLoadMore,
-    enabled: viewMode === "all" && hasMore && !loading,
+    enabled: viewMode === "all" && hasMore && !loading && !isSearching,
   });
 
   // Update URL when category, status, sort, ending-soon, search, or view changes
@@ -182,6 +263,7 @@ export default function MarketsPage() {
       previousCategoryParam.current !== categoryParam;
     previousCategoryParam.current = categoryParam;
     if (categoryChangedInUrl) {
+      lastPushedQueryRef.current = searchParams.toString();
       return;
     }
 
@@ -217,7 +299,8 @@ export default function MarketsPage() {
       params.delete("view");
     }
     const query = params.toString();
-    if (query !== searchParams.toString()) {
+    if (query !== lastPushedQueryRef.current) {
+      lastPushedQueryRef.current = query;
       router.push(query ? `?${query}` : "?");
     }
   }, [
@@ -246,15 +329,6 @@ export default function MarketsPage() {
       filtered = filtered.filter((m) => isEndingSoon(m.closeAt));
     }
 
-    if (debouncedSearch) {
-      const q = debouncedSearch.toLowerCase();
-      filtered = filtered.filter(
-        (m) =>
-          m.title.toLowerCase().includes(q) ||
-          m.category.toLowerCase().includes(q),
-      );
-    }
-
     if (viewMode === "favorites") {
       filtered = filtered.filter((m) => favoriteIds.has(m.id));
     }
@@ -269,7 +343,6 @@ export default function MarketsPage() {
     selectedCategories,
     selectedStatus,
     endingSoonOnly,
-    debouncedSearch,
     viewMode,
     favoriteIds,
     sortKey,
@@ -346,6 +419,9 @@ export default function MarketsPage() {
     return counts;
   }, [markets]);
 
+  const isPendingDebounce = searchQuery.trim() !== normalizedSearch;
+  const showSearchingIndicator = isSearching || isPendingDebounce;
+
   if (loading || favoritesLoading) return <MarketsPageLoadingSkeleton />;
 
   return (
@@ -361,24 +437,44 @@ export default function MarketsPage() {
 
         {/* Search Bar */}
         <div className="relative mb-6">
-          <Search className="absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+          <Search
+            className="absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+            aria-hidden="true"
+          />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search markets by title or category…"
-            className="w-full rounded-xl border border-white/10 bg-white/5 py-3 pl-11 pr-10 text-sm text-white outline-none transition focus:border-orange-400 focus:ring-2 focus:ring-orange-400/20 placeholder:text-slate-500"
+            className="w-full rounded-xl border border-white/10 bg-white/5 py-3 pl-11 pr-28 text-sm text-white outline-none transition focus:border-orange-400 focus:ring-2 focus:ring-orange-400/20 placeholder:text-slate-500"
             aria-label="Search markets"
           />
-          {searchQuery && (
-            <button
-              onClick={() => setSearchQuery("")}
-              className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white transition"
-              aria-label="Clear search"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          )}
+          <div className="absolute right-3 top-1/2 flex -translate-y-1/2 items-center gap-2">
+            {showSearchingIndicator && (
+              <span
+                role="status"
+                aria-live="polite"
+                aria-label="Searching markets"
+                className="inline-flex items-center gap-1.5 text-xs text-slate-400"
+              >
+                <Loader2
+                  className="h-3.5 w-3.5 animate-spin text-orange-400"
+                  aria-hidden="true"
+                />
+                <span className="hidden sm:inline">Searching…</span>
+              </span>
+            )}
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                className="text-slate-400 hover:text-white transition"
+                aria-label="Clear search"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* View Mode Tabs */}
@@ -496,7 +592,11 @@ export default function MarketsPage() {
         {/* Markets Grid */}
         {filteredMarkets.length > 0 ? (
           <>
-            <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
+            <div
+              className={`grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3 transition-opacity ${
+                isSearching ? "opacity-70" : "opacity-100"
+              }`}
+            >
               {filteredMarkets.map((market) => (
                 <MarketCard
                   key={market.id}

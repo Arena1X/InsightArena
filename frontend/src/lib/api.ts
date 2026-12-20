@@ -121,6 +121,13 @@ export interface ApiOptions extends Omit<RequestInit, 'body'> {
 
 const IDEMPOTENT_METHODS = new Set<string>(['GET']);
 
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === 'AbortError') ||
+    (error instanceof Error && error.name === 'AbortError')
+  );
+}
+
 async function requestOnce<T>(
   path: string,
   method: string,
@@ -147,6 +154,9 @@ async function requestOnce<T>(
   try {
     response = await fetch(`${env.API_URL}${path}`, config);
   } catch (error) {
+    if (isAbortError(error) || signal?.aborted) {
+      throw error;
+    }
     if (error instanceof Error) {
       throw new ApiError(`Network error: ${error.message}`, 'network', path);
     }
