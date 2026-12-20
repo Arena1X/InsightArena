@@ -174,10 +174,10 @@ describe('POST /seasons (HTTP integration)', () => {
 
     const body = res.body as {
       success: boolean;
-      error: { code: number; message: string };
+      error: { code: string; message: string };
     };
     expect(body.success).toBe(false);
-    expect(body.error.code).toBe(409);
+    expect(body.error.code).toBe('CONFLICT');
     expect(body.error.message).toContain('active season');
     expect(body.error.message).toContain('overlaps');
   });
@@ -207,8 +207,8 @@ describe('POST /seasons (HTTP integration)', () => {
       .send(dto)
       .expect(403);
 
-    const body = res.body as { success: boolean; error: { code: number } };
+    const body = res.body as { success: boolean; error: { code: string } };
     expect(body.success).toBe(false);
-    expect(body.error.code).toBe(403);
+    expect(body.error.code).toBe('FORBIDDEN');
   });
 });

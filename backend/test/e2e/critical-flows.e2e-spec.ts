@@ -263,7 +263,7 @@ describe('E2E: Critical Flows', () => {
         .expect(404);
 
       expect(res.body.success).toBe(false);
-      expect(res.body.error.code).toBe(404);
+      expect(res.body.error.code).toBe('NOT_FOUND');
     });
   });
 
@@ -290,7 +290,7 @@ describe('E2E: Critical Flows', () => {
         .expect(403)
         .expect((res) => {
           expect(res.body.success).toBe(false);
-          expect(res.body.error.code).toBe(403);
+          expect(res.body.error.code).toBe('FORBIDDEN');
         });
     });
   });
@@ -457,7 +457,7 @@ describe('E2E: Critical Flows', () => {
         .expect(404);
 
       expect(res.body.success).toBe(false);
-      expect(res.body.error.code).toBe(404);
+      expect(res.body.error.code).toBe('NOT_FOUND');
     });
   });
 });

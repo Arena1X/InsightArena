@@ -10,6 +10,7 @@ import {
   scValToNative,
   Networks,
   Transaction,
+  xdr,
 } from '@stellar/stellar-sdk';
 import {
   computeBackoffDelay,
@@ -88,6 +89,21 @@ export class SorobanPermanentError extends Error {
 }
 
 /**
+ * Thrown when simulation shows that a transaction would not succeed. The
+ * transaction was never submitted, so no fee was charged.
+ */
+export class SorobanSimulationError extends SorobanPermanentError {
+  constructor(
+    readonly operation: string,
+    /** Failure reported by the simulation, including any contract error. */
+    readonly reason: string,
+  ) {
+    super(`Simulation failed: ${reason}`);
+    this.name = 'SorobanSimulationError';
+  }
+}
+
+/**
  * Thrown when the Soroban RPC node itself is unreachable/unresponsive —
  * every retry attempt timed out or failed at the network layer. Distinct
  * from {@link SorobanPermanentError}, which means the RPC node responded
@@ -104,6 +120,15 @@ export class SorobanUnavailableError extends Error {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** What simulation predicted for a transaction before it was submitted. */
+export interface SorobanSimulationSummary {
+  /** Predicted contract return value as JSON; null when there is none. */
+  predicted_result: string | null;
+  /** Ledger keys (base64 XDR) the transaction reads and writes. */
+  footprint: { read_only: string[]; read_write: string[] };
+  resource_fee_stroops: string;
 }
 
 export interface SorobanPredictionResult {
@@ -125,6 +150,7 @@ export interface SorobanCreateSeasonResult {
 
 export interface SorobanRefundResult {
   tx_hash: string;
+  simulation?: SorobanSimulationSummary;
 }
 
 export interface SorobanRpcEvent {
@@ -164,6 +190,7 @@ const CONTRACT_ERROR_DISPUTE_NOT_FOUND = 62;
 
 export interface SorobanFinalizeEventResult {
   tx_hash: string;
+  simulation?: SorobanSimulationSummary;
 }
 
 const DEFAULT_RPC_TIMEOUT_MS = 10_000;
@@ -457,32 +484,9 @@ export class SorobanService {
           .setTimeout(30)
           .build();
 
-        // Simulate
-        const simulation = await this.callRpc(
-          `refundCompetitionParticipant[${cid}]:simulateTransaction`,
-          () => this.rpcServer.simulateTransaction(tx),
-        );
-        if (SorobanRpc.Api.isSimulationError(simulation)) {
-          if (simulation.error.includes('EscrowEmpty')) {
-            throw new Error('EscrowEmpty');
-          }
-          if (simulation.error.includes('InsufficientFunds')) {
-            throw new Error('InsufficientFunds');
-          }
-          throw new Error(`Simulation failed: ${simulation.error}`);
-        }
-
-        // Assemble and Sign
-        const assembledTx = SorobanRpc.assembleTransaction(
+        const { response, simulation } = await this.simulateAndSubmit(
           tx,
-          simulation,
-        ).build();
-        assembledTx.sign(serverKeypair);
-
-        // Submit (retries transient RPC errors with backoff; definitive
-        // rejections surface immediately)
-        const response = await this.sendTransactionWithRetry(
-          assembledTx,
+          serverKeypair,
           `refundCompetitionParticipant[${cid}]`,
         );
 
@@ -512,7 +516,7 @@ export class SorobanService {
           this.logger.log(
             `[${cid}] Refund transaction confirmed: tx_hash=${response.hash}`,
           );
-          return { tx_hash: response.hash };
+          return { tx_hash: response.hash, simulation };
         } else {
           throw new Error(
             `Transaction failed with status ${statusResponse.status}`,
@@ -810,26 +814,9 @@ export class SorobanService {
         .setTimeout(30)
         .build();
 
-      // Simulate
-      const simulation = await this.callRpc(
-        'finalizeEvent:simulateTransaction',
-        () => this.rpcServer.simulateTransaction(tx),
-      );
-      if (SorobanRpc.Api.isSimulationError(simulation)) {
-        throw new Error(`Simulation failed: ${simulation.error}`);
-      }
-
-      // Assemble and Sign
-      const assembledTx = SorobanRpc.assembleTransaction(
+      const { response, simulation } = await this.simulateAndSubmit(
         tx,
-        simulation,
-      ).build();
-      assembledTx.sign(serverKeypair);
-
-      // Submit (retries transient RPC errors with backoff; definitive
-      // rejections surface immediately)
-      const response = await this.sendTransactionWithRetry(
-        assembledTx,
+        serverKeypair,
         'finalizeEvent',
       );
 
@@ -858,7 +845,7 @@ export class SorobanService {
         this.logger.log(
           `finalizeEvent transaction confirmed: tx_hash=${response.hash}`,
         );
-        return { tx_hash: response.hash };
+        return { tx_hash: response.hash, simulation };
       } else {
         throw new Error(
           `Transaction failed with status ${statusResponse.status}`,
@@ -977,6 +964,89 @@ export class SorobanService {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Simulates a transaction and, only if it is predicted to succeed, applies
+   * the simulated footprint and resource fee, signs it and submits it.
+   */
+  private async simulateAndSubmit(
+    tx: Transaction,
+    signer: Keypair,
+    operation: string,
+  ): Promise<{
+    response: SorobanRpc.Api.SendTransactionResponse;
+    simulation: SorobanSimulationSummary;
+  }> {
+    const simulation = await this.simulateOrThrow(tx, operation);
+    const summary = this.summarizeSimulation(simulation);
+
+    // Adds the simulated resource fee on top of the inclusion fee.
+    const assembledTx = SorobanRpc.assembleTransaction(tx, simulation).build();
+    assembledTx.sign(signer);
+
+    this.logger.log(
+      `${operation}: simulation succeeded: result=${summary.predicted_result} footprint=${summary.footprint.read_only.length} read-only/${summary.footprint.read_write.length} read-write resource_fee=${summary.resource_fee_stroops} total_fee=${assembledTx.fee}`,
+    );
+
+    // Retries transient RPC errors with backoff; definitive rejections
+    // surface immediately.
+    const response = await this.sendTransactionWithRetry(
+      assembledTx,
+      operation,
+    );
+    return { response, simulation: summary };
+  }
+
+  /** Throws a {@link SorobanSimulationError} unless `tx` is ready to submit. */
+  private async simulateOrThrow(
+    tx: Transaction,
+    operation: string,
+  ): Promise<SorobanRpc.Api.SimulateTransactionSuccessResponse> {
+    const simulation = await this.callRpc(
+      `${operation}:simulateTransaction`,
+      () => this.rpcServer.simulateTransaction(tx),
+    );
+
+    if (SorobanRpc.Api.isSimulationError(simulation)) {
+      throw new SorobanSimulationError(operation, simulation.error);
+    }
+    // The call itself would succeed, but not until archived ledger entries
+    // have been restored by a separate transaction.
+    if (SorobanRpc.Api.isSimulationRestore(simulation)) {
+      throw new SorobanSimulationError(
+        operation,
+        'archived ledger entries must be restored first',
+      );
+    }
+    if (!SorobanRpc.Api.isSimulationSuccess(simulation)) {
+      throw new SorobanSimulationError(
+        operation,
+        'RPC returned no transaction data',
+      );
+    }
+    return simulation;
+  }
+
+  private summarizeSimulation(
+    simulation: SorobanRpc.Api.SimulateTransactionSuccessResponse,
+  ): SorobanSimulationSummary {
+    const retval = simulation.result?.retval;
+    const toBase64 = (key: xdr.LedgerKey) => key.toXDR('base64');
+
+    return {
+      // i128/u64 values decode to BigInt, which JSON cannot represent.
+      predicted_result: retval
+        ? (JSON.stringify(scValToNative(retval), (_key, value: unknown) =>
+            typeof value === 'bigint' ? value.toString() : value,
+          ) ?? null)
+        : null,
+      footprint: {
+        read_only: simulation.transactionData.getReadOnly().map(toBase64),
+        read_write: simulation.transactionData.getReadWrite().map(toBase64),
+      },
+      resource_fee_stroops: simulation.minResourceFee,
+    };
   }
 
   /**
