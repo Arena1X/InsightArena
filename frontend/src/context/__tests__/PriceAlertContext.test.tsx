@@ -167,6 +167,88 @@ describe("PriceAlertContext", () => {
     });
   });
 
+  describe("Editing thresholds", () => {
+    const storageKey = "insightarena.pricealerts.GTESTADDRESS";
+
+    async function setupWithAlert() {
+      const hook = renderHook(() => usePriceAlerts(), { wrapper });
+      await waitFor(() => expect(hook.result.current.isLoading).toBe(false));
+      await act(async () => {
+        await hook.result.current.addAlert({
+          marketId: "market-1",
+          outcome: "YES",
+          targetOdds: 0.6,
+          direction: "above",
+          enabled: true,
+        });
+      });
+      return { ...hook, alertId: hook.result.current.alerts[0].id };
+    }
+
+    it("should update the stored threshold and direction", async () => {
+      const { result, alertId } = await setupWithAlert();
+
+      await act(async () => {
+        await result.current.updateAlert(alertId, {
+          targetOdds: 0.35,
+          direction: "below",
+        });
+      });
+
+      const expected = { id: alertId, targetOdds: 0.35, direction: "below" };
+      expect(result.current.alerts[0]).toMatchObject(expected);
+      expect(
+        JSON.parse(window.localStorage.getItem(storageKey)!)[0],
+      ).toMatchObject(expected);
+    });
+
+    it.each([-0.1, 1.1, NaN])(
+      "should reject a threshold of %s with a message",
+      async (targetOdds) => {
+        const { result, alertId } = await setupWithAlert();
+        mockApiClientPatch.mockClear();
+
+        await expect(
+          result.current.updateAlert(alertId, { targetOdds }),
+        ).rejects.toThrow("Target odds must be between 0 and 100");
+
+        expect(result.current.alerts[0].targetOdds).toBe(0.6);
+        expect(mockApiClientPatch).not.toHaveBeenCalled();
+      },
+    );
+
+    it("should persist the change across reloads", async () => {
+      mockWallet = { address: "GTESTADDRESS", token: null };
+      const { result, alertId, unmount } = await setupWithAlert();
+
+      await act(async () => {
+        await result.current.updateAlert(alertId, { targetOdds: 0.75 });
+      });
+      unmount();
+
+      const reloaded = renderHook(() => usePriceAlerts(), { wrapper });
+      await waitFor(() =>
+        expect(reloaded.result.current.isLoading).toBe(false),
+      );
+      expect(reloaded.result.current.alerts).toEqual([
+        expect.objectContaining({ id: alertId, targetOdds: 0.75 }),
+      ]);
+    });
+
+    it("should re-arm an alert that already fired", async () => {
+      const { result, alertId } = await setupWithAlert();
+      act(() => result.current.checkAlert("market-1", 0.65, 0.35, 0.55, 0.45));
+      expect(mockNotifications.setNotifications).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await result.current.updateAlert(alertId, { targetOdds: 0.7 });
+      });
+      act(() => result.current.checkAlert("market-1", 0.75, 0.25, 0.65, 0.35));
+
+      expect(mockNotifications.setNotifications).toHaveBeenCalledTimes(2);
+    });
+  });
+
   describe("Removing alerts", () => {
     it("should remove an alert", async () => {
       const { result } = renderHook(() => usePriceAlerts(), { wrapper });

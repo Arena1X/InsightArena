@@ -48,14 +48,11 @@ describe("MarketDetailSkeleton", () => {
     expect(statCards).toHaveLength(3);
   });
 
-  it("renders dispute panel skeleton section", () => {
+  it("does not reserve space for the dispute panel, which only resolved markets show", () => {
     const { container } = render(<MarketDetailSkeleton />);
 
-    // Dispute panel with specific styling
-    const disputePanel = container.querySelector(
-      ".rounded-2xl.border.border-white\\/10.bg-black\\/20.p-4"
-    );
-    expect(disputePanel).toBeInTheDocument();
+    const disputePanel = container.querySelector(".bg-black\\/20");
+    expect(disputePanel).not.toBeInTheDocument();
   });
 
   it("renders price history chart skeleton with header and range selector", () => {
@@ -102,7 +99,7 @@ describe("MarketDetailSkeleton", () => {
     const { container } = render(<MarketDetailSkeleton />);
 
     // Description container
-    const descriptionContainer = container.querySelector(".mt-6.space-y-2");
+    const descriptionContainer = container.querySelector(".mt-6.leading-relaxed");
     expect(descriptionContainer).toBeInTheDocument();
 
     // Two description line skeletons
@@ -190,7 +187,7 @@ describe("MarketDetailSkeleton", () => {
     expect(xAxisLabels).toBeInTheDocument();
 
     // Three x-axis label skeletons
-    const labelSkeletons = xAxisLabels?.querySelectorAll(".h-3.w-20");
+    const labelSkeletons = xAxisLabels?.querySelectorAll(".h-4.w-20");
     expect(labelSkeletons?.length).toBe(3);
   });
 

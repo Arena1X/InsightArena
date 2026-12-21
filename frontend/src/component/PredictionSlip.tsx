@@ -1,8 +1,15 @@
 "use client";
 
-import { X, Minus, Plus, ShoppingCart, Loader2, Check } from "lucide-react";
+import {
+  X,
+  Minus,
+  Plus,
+  ShoppingCart,
+  Loader2,
+  Check,
+  AlertCircle,
+} from "lucide-react";
 import { usePredictionSlip } from "@/context/PredictionSlipContext";
-import { useState } from "react";
 
 export function PredictionSlipFloatingButton() {
   const { itemCount, toggleSlip, isOpen } = usePredictionSlip();
@@ -31,24 +38,31 @@ export function PredictionSlipPanel() {
     closeSlip,
     removeItem,
     updateAmount,
-    clearSlip,
+    submissions,
+    isSubmitting,
+    slipError,
+    submitSlip,
+    clearSubmissions,
   } = usePredictionSlip();
-
-  const [isConfirming, setIsConfirming] = useState(false);
-  const [confirmed, setConfirmed] = useState(false);
 
   if (!isOpen) return null;
 
-  async function handleConfirm() {
-    setIsConfirming(true);
-    await new Promise((r) => setTimeout(r, 1500));
-    setIsConfirming(false);
-    setConfirmed(true);
-    setTimeout(() => {
-      clearSlip();
-      setConfirmed(false);
-      closeSlip();
-    }, 2000);
+  const confirmedCount = submissions.filter(
+    (submission) => submission.status === "confirmed",
+  ).length;
+  // Failed submissions are back in `items`, so they are shown there instead.
+  const failures = new Map(
+    submissions
+      .filter((submission) => submission.status === "failed")
+      .map((submission) => [submission.item.marketId, submission.error]),
+  );
+  const placed = submissions.filter(
+    (submission) => submission.status !== "failed",
+  );
+
+  function handleDone() {
+    clearSubmissions();
+    closeSlip();
   }
 
   return (
@@ -77,20 +91,16 @@ export function PredictionSlipPanel() {
           </button>
         </div>
 
-        {confirmed ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center">
-            <div className="flex h-16 w-16 items-center justify-center rounded-full bg-emerald-500/10">
-              <Check className="h-8 w-8 text-emerald-400" />
-            </div>
-            <p className="text-xl font-semibold text-white">
-              Predictions Submitted!
-            </p>
-            <p className="text-slate-400">
-              All {itemCount} prediction{itemCount !== 1 ? "s" : ""} have been
-              placed successfully.
-            </p>
-          </div>
-        ) : items.length === 0 ? (
+        {slipError && (
+          <p
+            role="alert"
+            className="border-b border-rose-500/20 bg-rose-500/10 px-6 py-3 text-sm text-rose-300"
+          >
+            {slipError}
+          </p>
+        )}
+
+        {items.length === 0 && submissions.length === 0 ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center">
             <ShoppingCart className="h-12 w-12 text-slate-600" />
             <p className="text-lg font-medium text-slate-400">
@@ -103,10 +113,49 @@ export function PredictionSlipPanel() {
         ) : (
           <>
             <div className="flex-1 overflow-y-auto p-4 space-y-3">
+              {submissions.length > 0 && (
+                <p role="status" className="text-sm text-slate-300">
+                  {isSubmitting
+                    ? `Submitting ${submissions.length} prediction${submissions.length !== 1 ? "s" : ""}…`
+                    : `${confirmedCount} placed, ${failures.size} failed`}
+                </p>
+              )}
+              {placed.map(({ item, status }) => (
+                <div
+                  key={`submission-${item.marketId}`}
+                  className="flex items-center justify-between gap-3 rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-4"
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium text-white">
+                      {item.marketTitle}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-400">
+                      {item.outcome} · {item.amount.toFixed(2)} XLM
+                    </p>
+                  </div>
+                  <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium text-emerald-400">
+                    {status === "pending" ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" />
+                        Confirming…
+                      </>
+                    ) : (
+                      <>
+                        <Check className="h-4 w-4" />
+                        Placed
+                      </>
+                    )}
+                  </span>
+                </div>
+              ))}
               {items.map((item) => (
                 <div
                   key={item.marketId}
-                  className="rounded-xl border border-white/10 bg-white/5 p-4"
+                  className={`rounded-xl border bg-white/5 p-4 ${
+                    failures.has(item.marketId)
+                      ? "border-rose-500/40"
+                      : "border-white/10"
+                  }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex-1 min-w-0">
@@ -172,44 +221,63 @@ export function PredictionSlipPanel() {
                       {(item.amount * item.odds).toFixed(0)} XLM
                     </span>
                   </div>
+
+                  {failures.has(item.marketId) && (
+                    <p className="mt-3 flex items-start gap-2 text-xs text-rose-300">
+                      <AlertCircle className="h-4 w-4 shrink-0" />
+                      <span>Not placed: {failures.get(item.marketId)}</span>
+                    </p>
+                  )}
                 </div>
               ))}
             </div>
 
-            <div className="border-t border-white/10 px-6 py-4 space-y-3">
-              <div className="flex justify-between text-sm">
-                <span className="text-slate-400">Total Stake</span>
-                <span className="font-semibold text-white">
-                  {totalStake.toFixed(2)} XLM
-                </span>
-              </div>
-              <div className="flex justify-between text-sm">
-                <span className="text-slate-400">Est. Payout</span>
-                <span className="font-semibold text-emerald-400">
-                  {totalPayout.toFixed(2)} XLM
-                </span>
-              </div>
-              <div className="flex justify-between text-sm border-t border-white/5 pt-3">
-                <span className="text-slate-400">Profit</span>
-                <span className="font-semibold text-emerald-400">
-                  +{(totalPayout - totalStake).toFixed(2)} XLM
-                </span>
-              </div>
-              <button
-                onClick={handleConfirm}
-                disabled={isConfirming}
-                className="w-full rounded-full bg-orange-500 py-3 text-sm font-semibold text-white hover:bg-orange-400 disabled:opacity-60 transition mt-2"
-              >
-                {isConfirming ? (
-                  <span className="flex items-center justify-center gap-2">
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Confirming…
+            {items.length > 0 ? (
+              <div className="border-t border-white/10 px-6 py-4 space-y-3">
+                <div className="flex justify-between text-sm">
+                  <span className="text-slate-400">Total Stake</span>
+                  <span className="font-semibold text-white">
+                    {totalStake.toFixed(2)} XLM
                   </span>
-                ) : (
-                  `Confirm ${itemCount} Prediction${itemCount !== 1 ? "s" : ""}`
-                )}
-              </button>
-            </div>
+                </div>
+                <div className="flex justify-between text-sm">
+                  <span className="text-slate-400">Est. Payout</span>
+                  <span className="font-semibold text-emerald-400">
+                    {totalPayout.toFixed(2)} XLM
+                  </span>
+                </div>
+                <div className="flex justify-between text-sm border-t border-white/5 pt-3">
+                  <span className="text-slate-400">Profit</span>
+                  <span className="font-semibold text-emerald-400">
+                    +{(totalPayout - totalStake).toFixed(2)} XLM
+                  </span>
+                </div>
+                <button
+                  onClick={() => void submitSlip()}
+                  disabled={isSubmitting}
+                  className="w-full rounded-full bg-orange-500 py-3 text-sm font-semibold text-white hover:bg-orange-400 disabled:opacity-60 transition mt-2"
+                >
+                  {isSubmitting ? (
+                    <span className="flex items-center justify-center gap-2">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Confirming…
+                    </span>
+                  ) : (
+                    `Confirm ${itemCount} Prediction${itemCount !== 1 ? "s" : ""}`
+                  )}
+                </button>
+              </div>
+            ) : (
+              <div className="border-t border-white/10 px-6 py-4">
+                <button
+                  onClick={handleDone}
+                  disabled={isSubmitting}
+                  className="w-full rounded-full bg-orange-500 py-3 text-sm font-semibold text-white hover:bg-orange-400 disabled:opacity-60 transition"
+                >
+                  {isSubmitting ? "Confirming…" : "Done"}
+                </button>
+              </div>
+            )}
           </>
         )}
       </div>

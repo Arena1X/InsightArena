@@ -7,10 +7,12 @@ import { usePredictionSlip } from "@/context/PredictionSlipContext";
 import { InteractiveChart, type ChartSeries } from "@/component/ui/interactive-chart";
 import { Button } from "@/component/ui/button";
 import { Badge } from "@/component/ui/badge";
-import { Skeleton } from "@/component/ui/skeleton";
 import MarketDisputePanel from "@/component/markets/MarketDisputePanel";
-import { MarketDetailSkeleton } from "@/component/markets/MarketDetailSkeleton";
-import { ArrowLeft, AlertCircle, TrendingUp, Zap } from "lucide-react";
+import {
+  MarketDetailSkeleton,
+  PriceChartSkeleton,
+} from "@/component/markets/MarketDetailSkeleton";
+import { ArrowLeft, AlertCircle, Scale, TrendingUp, Zap } from "lucide-react";
 
 interface MarketDetail {
   id: string;
@@ -361,7 +363,9 @@ export default function MarketDetailPage() {
             </div>
 
             {priceLoading ? (
-              <Skeleton className="h-80 w-full rounded-xl" />
+              <div role="status" aria-label="Loading price history">
+                <PriceChartSkeleton />
+              </div>
             ) : priceError ? (
               <div className="flex items-center gap-3 rounded-xl border border-red-500/20 bg-red-500/5 p-6">
                 <AlertCircle className="h-5 w-5 shrink-0 text-red-400" />

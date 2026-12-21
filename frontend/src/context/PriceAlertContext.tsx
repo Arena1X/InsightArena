@@ -26,11 +26,28 @@ export interface PriceAlert {
   createdAt: string;
 }
 
+/** Market odds are probabilities, so a threshold must fall within this range. */
+export const PRICE_ALERT_BOUNDS = { min: 0, max: 1 } as const;
+
+/** Returns an error message when `targetOdds` is outside the market bounds. */
+export function getThresholdError(targetOdds: number): string | null {
+  const { min, max } = PRICE_ALERT_BOUNDS;
+  if (
+    !Number.isFinite(targetOdds) ||
+    targetOdds < min ||
+    targetOdds > max
+  ) {
+    return `Target odds must be between ${min * 100} and ${max * 100}`;
+  }
+  return null;
+}
+
 export interface PriceAlertContextValue {
   alerts: PriceAlert[];
   isLoading: boolean;
   getAlertsForMarket: (marketId: string) => PriceAlert[];
   addAlert: (alert: Omit<PriceAlert, "id" | "createdAt">) => Promise<void>;
+  /** Rejects without changing anything when `targetOdds` is out of bounds. */
   updateAlert: (id: string, updates: Partial<PriceAlert>) => Promise<void>;
   removeAlert: (id: string) => Promise<void>;
   checkAlert: (
@@ -178,6 +195,11 @@ export function PriceAlertProvider({ children }: { children: React.ReactNode }) 
 
   const updateAlert = useCallback(
     async (id: string, updates: Partial<PriceAlert>) => {
+      if (updates.targetOdds !== undefined) {
+        const thresholdError = getThresholdError(updates.targetOdds);
+        if (thresholdError) throw new Error(thresholdError);
+      }
+
       const updatedAlerts = alerts.map((alert) =>
         alert.id === id ? { ...alert, ...updates } : alert,
       );
@@ -187,6 +209,13 @@ export function PriceAlertProvider({ children }: { children: React.ReactNode }) 
 
       try {
         await syncToServer(updatedAlerts);
+        // A new condition re-arms an alert that has already fired.
+        if (
+          updates.targetOdds !== undefined ||
+          updates.direction !== undefined
+        ) {
+          triggeredAlertsRef.current.delete(id);
+        }
       } catch (error) {
         // Rollback on error
         setAlerts(alerts);
