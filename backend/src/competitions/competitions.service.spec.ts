@@ -1106,3 +1106,383 @@ describe('CompetitionsService', () => {
     });
   });
 });
+
+  // -------------------------------------------------------------------------
+  // Deterministic seeding tests
+  // -------------------------------------------------------------------------
+
+  describe('generateBracket - deterministic seeding', () => {
+    const mockBracketRepo = {
+      create: jest.fn(),
+      save: jest.fn(),
+      findOne: jest.fn(),
+    };
+    const mockRoundRepo = {
+      create: jest.fn(),
+      save: jest.fn(),
+      find: jest.fn(),
+    };
+    const mockMatchupRepo = {
+      create: jest.fn(),
+      save: jest.fn(),
+      find: jest.fn(),
+    };
+
+    beforeEach(() => {
+      jest.clearAllMocks();
+      mockBracketRepo.create.mockImplementation((v) => v);
+      mockBracketRepo.save.mockImplementation((v) =>
+        Promise.resolve({ id: 'bracket-1', ...v }),
+      );
+      mockRoundRepo.create.mockImplementation((v) => v);
+      mockRoundRepo.save.mockImplementation((v) =>
+        Promise.resolve({ id: `round-${v.round_number}`, ...v }),
+      );
+      let matchupCounter = 0;
+      mockMatchupRepo.create.mockImplementation((v) => v);
+      mockMatchupRepo.save.mockImplementation((v) =>
+        Promise.resolve({ id: `matchup-${matchupCounter++}`, ...v }),
+      );
+    });
+
+    const createParticipants = (count: number, baseScore = 100) =>
+      Array.from({ length: count }, (_, i) => ({
+        id: `p${i + 1}`,
+        score: baseScore - i,
+        rank: i + 1,
+        joined_at: new Date(2026, 0, i + 1),
+      }));
+
+    it('should produce identical seeding for identical inputs', async () => {
+      mockRepository.findOne.mockResolvedValue({
+        ...mockCompetition,
+        creator: { id: 'user-1' },
+      });
+      mockBracketRepo.findOne.mockResolvedValue(null);
+
+      const participants = createParticipants(6);
+      mockParticipantsRepository.find.mockResolvedValue(participants);
+
+      // First generation
+      await service.generateBracket(
+        'comp-1',
+        { metric: SeedingMetric.Score },
+        'user-1',
+      );
+
+      const firstGenMatchups = mockMatchupRepo.save.mock.calls
+        .map((call) => call[0])
+        .filter((m) => m.round_id === 'round-1');
+
+      // Reset mocks and generate again
+      jest.clearAllMocks();
+      mockBracketRepo.create.mockImplementation((v) => v);
+      mockBracketRepo.save.mockImplementation((v) =>
+        Promise.resolve({ id: 'bracket-2', ...v }),
+      );
+      mockRoundRepo.create.mockImplementation((v) => v);
+      mockRoundRepo.save.mockImplementation((v) =>
+        Promise.resolve({ id: `round-${v.round_number}`, ...v }),
+      );
+      let matchupCounter = 0;
+      mockMatchupRepo.create.mockImplementation((v) => v);
+      mockMatchupRepo.save.mockImplementation((v) =>
+        Promise.resolve({ id: `matchup-${matchupCounter++}`, ...v }),
+      );
+
+      mockRepository.findOne.mockResolvedValue({
+        ...mockCompetition,
+        creator: { id: 'user-1' },
+      });
+      mockBracketRepo.findOne.mockResolvedValue(null);
+      mockParticipantsRepository.find.mockResolvedValue(participants);
+
+      // Second generation
+      await service.generateBracket(
+        'comp-1',
+        { metric: SeedingMetric.Score },
+        'user-1',
+      );
+
+      const secondGenMatchups = mockMatchupRepo.save.mock.calls
+        .map((call) => call[0])
+        .filter((m) => m.round_id === 'round-1');
+
+      // Compare matchups - they should be identical
+      expect(firstGenMatchups.length).toBe(secondGenMatchups.length);
+      for (let i = 0; i < firstGenMatchups.length; i++) {
+        expect(firstGenMatchups[i].participant_1_id).toBe(
+          secondGenMatchups[i].participant_1_id,
+        );
+        expect(firstGenMatchups[i].participant_2_id).toBe(
+          secondGenMatchups[i].participant_2_id,
+        );
+        expect(firstGenMatchups[i].is_bye).toBe(secondGenMatchups[i].is_bye);
+      }
+    });
+
+    it('should assign byes to the correct top seeds', async () => {
+      mockRepository.findOne.mockResolvedValue({
+        ...mockCompetition,
+        creator: { id: 'user-1' },
+      });
+      mockBracketRepo.findOne.mockResolvedValue(null);
+
+      // 6 participants -> bracket size 8 -> 2 byes
+      const participants = createParticipants(6);
+      mockParticipantsRepository.find.mockResolvedValue(participants);
+
+      await service.generateBracket(
+        'comp-1',
+        { metric: SeedingMetric.Score },
+        'user-1',
+      );
+
+      const firstRoundMatchups = mockMatchupRepo.save.mock.calls
+        .map((call) => call[0])
+        .filter((m) => m.round_id === 'round-1');
+
+      // Find bye matchups
+      const byes = firstRoundMatchups.filter((m) => m.is_bye);
+      expect(byes).toHaveLength(2);
+
+      // Byes should go to top 2 seeds (p1 and p2)
+      const byeParticipants = byes.map((m) => m.participant_1_id).sort();
+      expect(byeParticipants).toEqual(['p1', 'p2']);
+
+      // Each bye should auto-advance the participant
+      byes.forEach((m) => {
+        expect(m.participant_2_id).toBeNull();
+        expect(m.winner_id).toBe(m.participant_1_id);
+      });
+    });
+
+    it('should use standard tournament seeding with proper opponent pairing', async () => {
+      mockRepository.findOne.mockResolvedValue({
+        ...mockCompetition,
+        creator: { id: 'user-1' },
+      });
+      mockBracketRepo.findOne.mockResolvedValue(null);
+
+      // 8 participants - full bracket, no byes
+      const participants = createParticipants(8);
+      mockParticipantsRepository.find.mockResolvedValue(participants);
+
+      await service.generateBracket(
+        'comp-1',
+        { metric: SeedingMetric.Score },
+        'user-1',
+      );
+
+      const firstRoundMatchups = mockMatchupRepo.save.mock.calls
+        .map((call) => call[0])
+        .filter((m) => m.round_id === 'round-1');
+
+      expect(firstRoundMatchups).toHaveLength(4);
+
+      // Standard tournament seeding pairs:
+      // Match 1: Seed 1 vs Seed 8 (p1 vs p8)
+      // Match 2: Seed 2 vs Seed 7 (p2 vs p7)
+      // Match 3: Seed 3 vs Seed 6 (p3 vs p6)
+      // Match 4: Seed 4 vs Seed 5 (p4 vs p5)
+      expect(firstRoundMatchups[0]).toMatchObject({
+        participant_1_id: 'p1',
+        participant_2_id: 'p8',
+        is_bye: false,
+      });
+      expect(firstRoundMatchups[1]).toMatchObject({
+        participant_1_id: 'p2',
+        participant_2_id: 'p7',
+        is_bye: false,
+      });
+      expect(firstRoundMatchups[2]).toMatchObject({
+        participant_1_id: 'p3',
+        participant_2_id: 'p6',
+        is_bye: false,
+      });
+      expect(firstRoundMatchups[3]).toMatchObject({
+        participant_1_id: 'p4',
+        participant_2_id: 'p5',
+        is_bye: false,
+      });
+    });
+
+    it('should handle tie-breaking deterministically using participant ID', async () => {
+      mockRepository.findOne.mockResolvedValue({
+        ...mockCompetition,
+        creator: { id: 'user-1' },
+      });
+      mockBracketRepo.findOne.mockResolvedValue(null);
+
+      // Create participants with identical scores but different IDs
+      const participants = [
+        {
+          id: 'p-aaa',
+          score: 100,
+          rank: 1,
+          joined_at: new Date(2026, 0, 1),
+        },
+        {
+          id: 'p-bbb',
+          score: 100,
+          rank: 1,
+          joined_at: new Date(2026, 0, 1),
+        },
+        {
+          id: 'p-ccc',
+          score: 100,
+          rank: 1,
+          joined_at: new Date(2026, 0, 1),
+        },
+        {
+          id: 'p-ddd',
+          score: 100,
+          rank: 1,
+          joined_at: new Date(2026, 0, 1),
+        },
+      ];
+
+      mockParticipantsRepository.find.mockResolvedValue(participants);
+
+      await service.generateBracket(
+        'comp-1',
+        { metric: SeedingMetric.Score },
+        'user-1',
+      );
+
+      const firstRoundMatchups = mockMatchupRepo.save.mock.calls
+        .map((call) => call[0])
+        .filter((m) => m.round_id === 'round-1');
+
+      // With deterministic ID sorting, order should be: p-aaa, p-bbb, p-ccc, p-ddd
+      // Pairing: (p-aaa vs p-ddd), (p-bbb vs p-ccc)
+      expect(firstRoundMatchups[0]).toMatchObject({
+        participant_1_id: 'p-aaa',
+        participant_2_id: 'p-ddd',
+      });
+      expect(firstRoundMatchups[1]).toMatchObject({
+        participant_1_id: 'p-bbb',
+        participant_2_id: 'p-ccc',
+      });
+    });
+
+    it('should regenerate the exact same bracket structure', async () => {
+      mockRepository.findOne.mockResolvedValue({
+        ...mockCompetition,
+        creator: { id: 'user-1' },
+      });
+      mockBracketRepo.findOne.mockResolvedValue(null);
+
+      const participants = createParticipants(7);
+      mockParticipantsRepository.find.mockResolvedValue(participants);
+
+      // First generation
+      await service.generateBracket(
+        'comp-1',
+        { metric: SeedingMetric.Score },
+        'user-1',
+      );
+
+      const firstGenAllMatchups = mockMatchupRepo.save.mock.calls.map(
+        (call) => call[0],
+      );
+
+      // Reset and regenerate
+      jest.clearAllMocks();
+      mockBracketRepo.create.mockImplementation((v) => v);
+      mockBracketRepo.save.mockImplementation((v) =>
+        Promise.resolve({ id: 'bracket-2', ...v }),
+      );
+      mockRoundRepo.create.mockImplementation((v) => v);
+      mockRoundRepo.save.mockImplementation((v) =>
+        Promise.resolve({ id: `round-${v.round_number}`, ...v }),
+      );
+      let matchupCounter = 0;
+      mockMatchupRepo.create.mockImplementation((v) => v);
+      mockMatchupRepo.save.mockImplementation((v) =>
+        Promise.resolve({ id: `matchup-${matchupCounter++}`, ...v }),
+      );
+
+      mockRepository.findOne.mockResolvedValue({
+        ...mockCompetition,
+        creator: { id: 'user-1' },
+      });
+      mockBracketRepo.findOne.mockResolvedValue(null);
+      mockParticipantsRepository.find.mockResolvedValue(participants);
+
+      await service.generateBracket(
+        'comp-1',
+        { metric: SeedingMetric.Score },
+        'user-1',
+      );
+
+      const secondGenAllMatchups = mockMatchupRepo.save.mock.calls.map(
+        (call) => call[0],
+      );
+
+      // Both should have same structure
+      expect(firstGenAllMatchups.length).toBe(secondGenAllMatchups.length);
+
+      // All matchups should be identical
+      for (let i = 0; i < firstGenAllMatchups.length; i++) {
+        expect(firstGenAllMatchups[i].match_number).toBe(
+          secondGenAllMatchups[i].match_number,
+        );
+        expect(firstGenAllMatchups[i].participant_1_id).toBe(
+          secondGenAllMatchups[i].participant_1_id,
+        );
+        expect(firstGenAllMatchups[i].participant_2_id).toBe(
+          secondGenAllMatchups[i].participant_2_id,
+        );
+        expect(firstGenAllMatchups[i].is_bye).toBe(
+          secondGenAllMatchups[i].is_bye,
+        );
+        expect(firstGenAllMatchups[i].winner_id).toBe(
+          secondGenAllMatchups[i].winner_id,
+        );
+      }
+    });
+
+    it('should correctly assign byes for 3 participants', async () => {
+      mockRepository.findOne.mockResolvedValue({
+        ...mockCompetition,
+        creator: { id: 'user-1' },
+      });
+      mockBracketRepo.findOne.mockResolvedValue(null);
+
+      // 3 participants -> bracket size 4 -> 1 bye
+      const participants = createParticipants(3);
+      mockParticipantsRepository.find.mockResolvedValue(participants);
+
+      await service.generateBracket(
+        'comp-1',
+        { metric: SeedingMetric.Score },
+        'user-1',
+      );
+
+      const firstRoundMatchups = mockMatchupRepo.save.mock.calls
+        .map((call) => call[0])
+        .filter((m) => m.round_id === 'round-1');
+
+      expect(firstRoundMatchups).toHaveLength(2);
+
+      // Should be 1 bye and 1 real match
+      const byes = firstRoundMatchups.filter((m) => m.is_bye);
+      const realMatches = firstRoundMatchups.filter((m) => !m.is_bye);
+
+      expect(byes).toHaveLength(1);
+      expect(realMatches).toHaveLength(1);
+
+      // Top seed (p1) should get the bye
+      expect(byes[0].participant_1_id).toBe('p1');
+      expect(byes[0].winner_id).toBe('p1');
+
+      // p2 and p3 should face each other
+      expect(realMatches[0]).toMatchObject({
+        participant_1_id: 'p2',
+        participant_2_id: 'p3',
+        winner_id: null,
+      });
+    });
+  });
+});
