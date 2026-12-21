@@ -8,24 +8,38 @@ import { MarketStatus } from '../markets/dto/list-markets.dto';
 import { MarketsService } from '../markets/markets.service';
 import { LeaderboardService } from '../leaderboard/leaderboard.service';
 import {
+  CacheWarmingGroup,
   CacheWarmingStrategy,
   getCacheWarmingStrategy,
 } from './cache-warming.config';
 import { CACHE_WARMING_KEYS } from './cache-warming.keys';
 
-interface WarmMetrics {
-  warmed: string[];
-  failed: Array<{ key: string; reason: string }>;
+/** Outcome of warming one priority group. */
+export interface WarmBatchMetrics {
+  group: CacheWarmingGroup;
+  warmed: number;
+  failed: number;
   duration_ms: number;
 }
 
-type CacheWarmResult = Omit<WarmMetrics, 'duration_ms'>;
+export interface WarmMetrics {
+  warmed: string[];
+  failed: Array<{ key: string; reason: string }>;
+  /** One entry per priority group, in the order they were warmed. */
+  batches: WarmBatchMetrics[];
+  duration_ms: number;
+}
+
+type CacheWarmResult = Pick<WarmMetrics, 'warmed' | 'failed'>;
 
 @Injectable()
 export class CacheWarmingService {
   private readonly logger = new Logger(CacheWarmingService.name);
   private readonly strategy: CacheWarmingStrategy;
   private isWarming = false;
+  private lastMetrics: WarmMetrics | null = null;
+  private activeLoads = 0;
+  private readonly waitingLoads: Array<() => void> = [];
 
   constructor(
     @Inject(CACHE_MANAGER) private readonly cacheManager: Cache,
@@ -35,6 +49,11 @@ export class CacheWarmingService {
     configService: ConfigService,
   ) {
     this.strategy = getCacheWarmingStrategy(configService);
+  }
+
+  /** Metrics of the last completed warm cycle, or null before the first one. */
+  getLastWarmMetrics(): WarmMetrics | null {
+    return this.lastMetrics;
   }
 
   @Cron('0 */10 * * * *')
@@ -62,31 +81,58 @@ export class CacheWarmingService {
     this.logger.log('Cache warming started');
     const result: CacheWarmResult = { warmed: [], failed: [] };
 
-    const [, trendingEvents] = await Promise.all([
-      this.runSubWarmer('warmActiveEvents', () =>
-        this.warmActiveEvents(result),
-      ),
-      this.runSubWarmer('warmTrendingEvents', () =>
-        this.warmTrendingEvents(result),
-      ),
-      this.runSubWarmer('warmPlatformStatistics', () =>
-        this.warmPlatformStatistics(result),
-      ),
-      this.runSubWarmer('warmLeaderboard', () =>
-        this.warmLeaderboard(result),
-      ),
-    ]);
+    const batches: WarmBatchMetrics[] = [];
 
-    await this.runSubWarmer('warmPopularEventDetails', () =>
-      this.warmPopularEventDetails(result, trendingEvents?.data ?? []),
-    );
+    // Popular event details are derived from the trending list, which the
+    // strategy guarantees to be warmed first.
+    let trendingEvents: Array<{ id: string }> = [];
+    const warmers: Record<CacheWarmingGroup, () => Promise<unknown>> = {
+      'active-events': () => this.warmActiveEvents(result),
+      'trending-events': async () => {
+        trendingEvents = (await this.warmTrendingEvents(result))?.data ?? [];
+      },
+      'popular-event-details': () =>
+        this.warmPopularEventDetails(result, trendingEvents),
+      leaderboard: () => this.warmLeaderboard(result),
+      'platform-statistics': () => this.warmPlatformStatistics(result),
+    };
+
+    // One group at a time, so hot keys are never queued behind colder ones.
+    for (const group of this.strategy.priority) {
+      batches.push(await this.warmBatch(group, warmers[group], result));
+    }
 
     const duration_ms = Date.now() - start;
+    this.lastMetrics = { ...result, batches, duration_ms };
     this.logger.log(
       `Cache warming finished: warmed=${result.warmed.length}, failed=${result.failed.length}, duration=${duration_ms}ms`,
     );
 
     return result;
+  }
+
+  /** Warms one priority group and records how long it took. */
+  private async warmBatch(
+    group: CacheWarmingGroup,
+    task: () => Promise<unknown>,
+    result: CacheWarmResult,
+  ): Promise<WarmBatchMetrics> {
+    const start = Date.now();
+    const warmedBefore = result.warmed.length;
+    const failedBefore = result.failed.length;
+
+    await this.runSubWarmer(group, task);
+
+    const metrics: WarmBatchMetrics = {
+      group,
+      warmed: result.warmed.length - warmedBefore,
+      failed: result.failed.length - failedBefore,
+      duration_ms: Date.now() - start,
+    };
+    this.logger.log(
+      `Cache warming batch ${group}: warmed=${metrics.warmed}, failed=${metrics.failed}, duration=${metrics.duration_ms}ms`,
+    );
+    return metrics;
   }
 
   /**
@@ -194,7 +240,7 @@ export class CacheWarmingService {
     result: CacheWarmResult,
   ): Promise<T | null> {
     try {
-      const value = await loader();
+      const value = await this.withLoadSlot(loader);
       await this.cacheManager.set(key, value, this.strategy.ttlSeconds * 1000);
       result.warmed.push(key);
       this.logger.debug(`Cache warmed: ${key}`);
@@ -204,6 +250,31 @@ export class CacheWarmingService {
       result.failed.push({ key, reason });
       this.logger.warn(`Cache warming failed for ${key}: ${reason}`);
       return null;
+    }
+  }
+
+  /**
+   * Bounds how many loaders hit the database at once. Shared by warm cycles
+   * and direct `warmLeaderboard` calls, so overlapping callers stay within the
+   * limit together.
+   */
+  private async withLoadSlot<T>(loader: () => Promise<T>): Promise<T> {
+    if (this.activeLoads >= this.strategy.concurrency) {
+      // The finishing load hands its slot over, so the count is unchanged.
+      await new Promise<void>((resolve) => this.waitingLoads.push(resolve));
+    } else {
+      this.activeLoads++;
+    }
+
+    try {
+      return await loader();
+    } finally {
+      const next = this.waitingLoads.shift();
+      if (next) {
+        next();
+      } else {
+        this.activeLoads--;
+      }
     }
   }
 }

@@ -366,6 +366,27 @@ class EnvironmentVariables {
   @IsBooleanString()
   CACHE_WARMING_ENABLED?: string;
 
+  /** Default: 4 — loaders allowed to hit the DB at once while warming */
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  CACHE_WARMING_CONCURRENCY?: number;
+
+  /** Default: see DEFAULT_CACHE_WARMING_PRIORITY — key groups, hottest first */
+  @IsOptional()
+  @IsString()
+  CACHE_WARMING_PRIORITY?: string;
+
+  /** Default: 100kb */
+  @IsOptional()
+  @IsString()
+  MAX_REQUEST_BODY_SIZE?: string;
+
+  /** Default: unset — comma-separated `[METHOD ]/path=size` entries */
+  @IsOptional()
+  @IsString()
+  REQUEST_BODY_SIZE_OVERRIDES?: string;
+
   @IsOptional()
   @IsNumber()
   @Min(1)

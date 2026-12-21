@@ -140,20 +140,20 @@ describe('Users (e2e)', () => {
           (res: {
             body: {
               success: boolean;
-              error: { code: number; message: string };
+              error: { code: string; message: string };
               timestamp: string;
             };
           }) => {
             const body = res.body as {
               success: boolean;
-              error: { code: number; message: string };
+              error: { code: string; message: string };
               timestamp: string;
             };
 
             expect(body).toMatchObject({
               success: false,
             });
-            expect(body.error.code).toBe(404);
+            expect(body.error.code).toBe('NOT_FOUND');
             expect(body.error.message).toContain('not found');
             expect(typeof body.timestamp).toBe('string');
           },

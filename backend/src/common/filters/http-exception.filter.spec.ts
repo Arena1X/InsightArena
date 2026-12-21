@@ -1,5 +1,18 @@
-import { ArgumentsHost, HttpException, HttpStatus } from '@nestjs/common';
-import { HttpExceptionFilter } from './http-exception.filter';
+import {
+  ArgumentsHost,
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  NotFoundException,
+  PayloadTooLargeException,
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { InsufficientLiquidityException } from '../../predictions/exceptions/insufficient-liquidity.exception';
+import { MarketClosedException } from '../../predictions/exceptions/market-closed.exception';
+import { ApiErrorEnvelope, HttpExceptionFilter } from './http-exception.filter';
 import { QueryFailedError } from 'typeorm';
 
 describe('HttpExceptionFilter', () => {
@@ -50,8 +63,9 @@ describe('HttpExceptionFilter', () => {
         expect.objectContaining({
           success: false,
           error: {
-            code: HttpStatus.BAD_REQUEST,
+            code: 'BAD_REQUEST',
             message: 'Bad request',
+            details: null,
           },
         }),
       );
@@ -72,8 +86,9 @@ describe('HttpExceptionFilter', () => {
         expect.objectContaining({
           success: false,
           error: {
-            code: HttpStatus.UNPROCESSABLE_ENTITY,
+            code: 'VALIDATION_FAILED',
             message: 'Field is required, Invalid format',
+            details: ['Field is required', 'Invalid format'],
           },
         }),
       );
@@ -92,8 +107,9 @@ describe('HttpExceptionFilter', () => {
         expect.objectContaining({
           success: false,
           error: {
-            code: HttpStatus.UNAUTHORIZED,
+            code: 'UNAUTHORIZED',
             message: 'Unauthorized access',
+            details: null,
           },
         }),
       );
@@ -110,8 +126,9 @@ describe('HttpExceptionFilter', () => {
         expect.objectContaining({
           success: false,
           error: {
-            code: HttpStatus.CONFLICT,
+            code: 'DUPLICATE_RECORD',
             message: 'A record with these details already exists.',
+            details: null,
           },
         }),
       );
@@ -130,8 +147,9 @@ describe('HttpExceptionFilter', () => {
         expect.objectContaining({
           success: false,
           error: {
-            code: HttpStatus.INTERNAL_SERVER_ERROR,
-            message: 'Database query failed',
+            code: 'DATABASE_ERROR',
+            message: 'Internal server error',
+            details: null,
           },
         }),
       );
@@ -149,8 +167,9 @@ describe('HttpExceptionFilter', () => {
         expect.objectContaining({
           success: false,
           error: {
-            code: HttpStatus.INTERNAL_SERVER_ERROR,
+            code: 'INTERNAL_SERVER_ERROR',
             message: 'Internal server error',
+            details: null,
           },
         }),
       );
@@ -179,8 +198,9 @@ describe('HttpExceptionFilter', () => {
       expect(mockResponse.json).toHaveBeenCalledWith(
         expect.objectContaining({
           error: {
-            code: HttpStatus.BAD_REQUEST,
+            code: 'VALIDATION_FAILED',
             message: 'error1, error2, error3',
+            details: ['error1', 'error2', 'error3'],
           },
         }),
       );
@@ -199,8 +219,9 @@ describe('HttpExceptionFilter', () => {
         expect.objectContaining({
           success: false,
           error: {
-            code: HttpStatus.NOT_FOUND,
+            code: 'NOT_FOUND',
             message: 'Resource not found',
+            details: null,
           },
         }),
       );
@@ -219,11 +240,119 @@ describe('HttpExceptionFilter', () => {
         expect.objectContaining({
           success: false,
           error: {
-            code: HttpStatus.FORBIDDEN,
+            code: 'FORBIDDEN',
             message: 'Access forbidden',
+            details: null,
           },
         }),
       );
+    });
+  });
+
+  describe('error codes', () => {
+    const envelopeFor = (exception: unknown) => {
+      mockResponse.json.mockClear();
+      filter.catch(exception, mockHost as ArgumentsHost);
+      return mockResponse.json.mock.calls[0][0] as ApiErrorEnvelope;
+    };
+    const uniqueViolation = () =>
+      new QueryFailedError(
+        'INSERT',
+        [],
+        Object.assign(new Error('duplicate key'), { code: '23505' }),
+      );
+
+    it.each([
+      [new BadRequestException('x'), 'BAD_REQUEST'],
+      [new BadRequestException(['x']), 'VALIDATION_FAILED'],
+      [new UnauthorizedException(), 'UNAUTHORIZED'],
+      [new ForbiddenException(), 'FORBIDDEN'],
+      [new NotFoundException(), 'NOT_FOUND'],
+      [new ConflictException(), 'CONFLICT'],
+      [new PayloadTooLargeException(), 'PAYLOAD_TOO_LARGE'],
+      [new HttpException('x', 429), 'TOO_MANY_REQUESTS'],
+      [new ServiceUnavailableException(), 'SERVICE_UNAVAILABLE'],
+      [new HttpException('x', 418), 'BAD_REQUEST'],
+      [uniqueViolation(), 'DUPLICATE_RECORD'],
+      [new MarketClosedException('closed'), 'MARKET_CLOSED'],
+      [new Error('x'), 'INTERNAL_SERVER_ERROR'],
+    ])('maps %p to its documented code %s', (exception, code) => {
+      expect(envelopeFor(exception).error.code).toBe(code);
+    });
+
+    it('uses the same envelope shape for every error type', () => {
+      const exceptions = [
+        new BadRequestException(['a', 'b']),
+        new NotFoundException('missing'),
+        new HttpException('plain string', 403),
+        new MarketClosedException('closed'),
+        uniqueViolation(),
+        new Error('boom'),
+        'not even an error',
+      ];
+
+      for (const exception of exceptions) {
+        const envelope = envelopeFor(exception);
+        expect(Object.keys(envelope)).toEqual([
+          'success',
+          'error',
+          'timestamp',
+        ]);
+        expect(Object.keys(envelope.error)).toEqual([
+          'code',
+          'message',
+          'details',
+        ]);
+        expect(typeof envelope.error.code).toBe('string');
+        expect(typeof envelope.error.message).toBe('string');
+      }
+    });
+
+    it('exposes the structured details of a domain exception', () => {
+      const exception = new InsufficientLiquidityException('1', '2', '3');
+
+      expect(envelopeFor(exception).error).toEqual({
+        code: 'INSUFFICIENT_LIQUIDITY',
+        message: 'Market has insufficient liquidity to price this prediction',
+        details: { actualPrice: '1', actualShares: '2', minShares: '3' },
+      });
+    });
+
+    it('hides the message and details of server errors', () => {
+      const exception = new HttpException(
+        { message: 'db password is wrong', host: 'db.internal' },
+        500,
+      );
+
+      expect(envelopeFor(exception).error).toEqual({
+        code: 'INTERNAL_SERVER_ERROR',
+        message: 'Internal server error',
+        details: null,
+      });
+    });
+
+    it('never leaks a stack trace in production', () => {
+      const previousEnv = process.env.NODE_ENV;
+      process.env.NODE_ENV = 'production';
+      try {
+        const error = new Error('boom');
+        const exceptions = [
+          error,
+          new HttpException({ message: 'bad', stack: error.stack }, 400),
+          new HttpException(
+            { message: 'bad', details: { cause: { stack: error.stack } } },
+            400,
+          ),
+        ];
+
+        for (const exception of exceptions) {
+          const serialized = JSON.stringify(envelopeFor(exception));
+          expect(serialized).not.toContain('stack');
+          expect(serialized).not.toContain('.spec.ts');
+        }
+      } finally {
+        process.env.NODE_ENV = previousEnv;
+      }
     });
   });
 });

@@ -62,6 +62,21 @@ OpenAPI JSON: `http://localhost:3000/api/v1/docs-json`
 | `SOROBAN_CONTRACT_ID` | Deployed contract ID              |
 | `PORT`                | Server port (default `3000`)      |
 
+See `.env.example` for the optional variables and their defaults.
+
+### Request body size limits
+
+Request bodies over `MAX_REQUEST_BODY_SIZE` (default `100kb`) are rejected with `413` before they are parsed. Override the limit per route with `REQUEST_BODY_SIZE_OVERRIDES`, a comma-separated list of `[METHOD ]/path=size` entries:
+
+```bash
+REQUEST_BODY_SIZE_OVERRIDES=POST /admin/markets/bulk-import=5mb,/webhooks/*=256kb
+```
+
+- Paths omit the `/api/v1` prefix. `:id` matches one path segment; a trailing `/*` matches everything below.
+- Sizes accept `b`, `kb` or `mb`. An override can raise or lower the default.
+- The first matching entry wins, so list specific routes before wildcards.
+- Malformed values stop the app from starting.
+
 ---
 
 ## Scripts

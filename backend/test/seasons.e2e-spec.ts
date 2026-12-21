@@ -142,11 +142,11 @@ describe('GET /seasons/active (HTTP integration)', () => {
 
     const body = res.body as {
       success: boolean;
-      error: { code: number; message: string };
+      error: { code: string; message: string };
     };
 
     expect(body.success).toBe(false);
-    expect(body.error.code).toBe(404);
+    expect(body.error.code).toBe('NOT_FOUND');
     expect(body.error.message).toContain('No active season exists');
     expect(body.error.message).toContain('marked active');
   });

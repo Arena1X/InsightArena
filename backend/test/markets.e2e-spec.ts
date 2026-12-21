@@ -160,12 +160,12 @@ describe('Markets (e2e)', () => {
         .expect((res) => {
           const body = res.body as {
             success: boolean;
-            error: { code: number; message: string };
+            error: { code: string; message: string };
             timestamp: string;
           };
 
           expect(body.success).toBe(false);
-          expect(body.error.code).toBe(404);
+          expect(body.error.code).toBe('NOT_FOUND');
           expect(body.error.message).toContain('not found');
         });
     });
@@ -257,12 +257,12 @@ describe('Markets (e2e)', () => {
         .expect((res) => {
           const body = res.body as {
             success: boolean;
-            error: { code: number; message: string };
+            error: { code: string; message: string };
             timestamp: string;
           };
 
           expect(body.success).toBe(false);
-          expect(body.error.code).toBe(404);
+          expect(body.error.code).toBe('NOT_FOUND');
           expect(body.error.message).toContain('not found');
         });
     });
@@ -281,12 +281,12 @@ describe('Markets (e2e)', () => {
         .expect((res) => {
           const body = res.body as {
             success: boolean;
-            error: { code: number; message: string };
+            error: { code: string; message: string };
             timestamp: string;
           };
 
           expect(body.success).toBe(false);
-          expect(body.error.code).toBe(409);
+          expect(body.error.code).toBe('CONFLICT');
           expect(body.error.message).toContain(
             'Resolved markets cannot be cancelled',
           );
@@ -308,12 +308,12 @@ describe('Markets (e2e)', () => {
         .expect((res) => {
           const body = res.body as {
             success: boolean;
-            error: { code: number; message: string };
+            error: { code: string; message: string };
             timestamp: string;
           };
 
           expect(body.success).toBe(false);
-          expect(body.error.code).toBe(409);
+          expect(body.error.code).toBe('CONFLICT');
           expect(body.error.message).toContain('Market is already cancelled');
         });
     });
@@ -330,12 +330,12 @@ describe('Markets (e2e)', () => {
         .expect((res) => {
           const body = res.body as {
             success: boolean;
-            error: { code: number; message: string };
+            error: { code: string; message: string };
             timestamp: string;
           };
 
           expect(body.success).toBe(false);
-          expect(body.error.code).toBe(401);
+          expect(body.error.code).toBe('UNAUTHORIZED');
         });
     });
 
@@ -349,12 +349,12 @@ describe('Markets (e2e)', () => {
         .expect((res) => {
           const body = res.body as {
             success: boolean;
-            error: { code: number; message: string };
+            error: { code: string; message: string };
             timestamp: string;
           };
 
           expect(body.success).toBe(false);
-          expect(body.error.code).toBe(401);
+          expect(body.error.code).toBe('UNAUTHORIZED');
         });
     });
   });
