@@ -38,6 +38,7 @@ import { ResolveMarketDto } from './dto/resolve-market.dto';
 import { SetFeaturedMarketDto } from './dto/set-featured-market.dto';
 import { StatsResponseDto } from './dto/stats-response.dto';
 import { UpdateUserRoleDto } from './dto/update-user-role.dto';
+import { UpdateMarketSlippageDto } from './dto/update-market-slippage.dto';
 
 type RequestUser = Request & { user: { id: string } };
 
@@ -267,7 +268,7 @@ export class AdminController {
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Set or clear a market\'s featured flag, featured order, and featured ' +
+      "Set or clear a market's featured flag, featured order, and featured " +
       'expiry. Order and expiry are bounds-checked; past expiry is rejected.',
   })
   @ApiResponse({ status: 200, description: 'Market featured fields updated' })
@@ -282,6 +283,34 @@ export class AdminController {
       id,
       dto,
       (req as { user: { id: string } }).user.id,
+    );
+  }
+
+  @Patch('markets/:id/slippage-tolerance')
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Configure per-market slippage tolerance. Set to null to use global default (0 bps). ' +
+      'Value is in basis points: 100 bps = 1%, 500 bps = 5%, max 5000 bps (50%).',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Market slippage tolerance updated',
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Invalid slippage tolerance value',
+  })
+  @ApiResponse({ status: 404, description: 'Market not found' })
+  async updateMarketSlippageTolerance(
+    @Param('id') id: string,
+    @Body() dto: UpdateMarketSlippageDto,
+    @Request() req: RequestUser,
+  ) {
+    return this.adminService.updateMarketSlippageTolerance(
+      id,
+      dto.slippage_tolerance_bps ?? null,
+      req.user.id,
     );
   }
 }
