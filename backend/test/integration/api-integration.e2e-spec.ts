@@ -304,7 +304,7 @@ describe('API Integration Tests', () => {
         .expect(404)
         .expect((res) => {
           expect(res.body.success).toBe(false);
-          expect(res.body.error.code).toBe(404);
+          expect(res.body.error.code).toBe('NOT_FOUND');
           expect(res.body.error).toHaveProperty('message');
           expect(res.body).toHaveProperty('timestamp');
         });
@@ -373,7 +373,7 @@ describe('API Integration Tests', () => {
         .expect(404)
         .expect((res) => {
           expect(res.body.success).toBe(false);
-          expect(res.body.error.code).toBe(404);
+          expect(res.body.error.code).toBe('NOT_FOUND');
         });
     });
   });

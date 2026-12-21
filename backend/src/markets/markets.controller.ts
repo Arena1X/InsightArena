@@ -3,12 +3,14 @@ import {
   Controller,
   Delete,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Param,
   Patch,
   Post,
   Query,
+  Res,
   UseGuards,
   UseInterceptors,
   ValidationPipe,
@@ -20,6 +22,7 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
+import type { Response } from 'express';
 import { ThrottleTier } from '../common/decorators/throttle-tier.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { DateRangeQueryDto } from '../common/dto/date-range-query.dto';
@@ -38,8 +41,10 @@ import { ProposeResolutionDto } from './dto/propose-resolution.dto';
 import { ResolveChallengeDto } from './dto/resolve-challenge.dto';
 import { UpdateMarketDto } from './dto/update-market.dto';
 import {
+  CursorPaginatedMarketsResponse,
   ListMarketsDto,
   PaginatedMarketsResponse,
+  usesCursorPagination,
 } from './dto/list-markets.dto';
 import { PriceHistoryQueryDto } from './dto/price-history-query.dto';
 import { PredictionStatsDto } from './dto/prediction-stats.dto';
@@ -55,6 +60,10 @@ import { AnalyticsService } from '../analytics/analytics.service';
 import { MarketAnalyticsDto } from '../analytics/dto/market-analytics.dto';
 import { DisputesService } from '../disputes/disputes.service';
 import { buildPaginationMeta } from '../common/dto/pagination-query.dto';
+import { matchesIfNoneMatch } from '../common/etag.util';
+
+/** How long clients may reuse a market detail response before revalidating. */
+const MARKET_DETAIL_MAX_AGE_SECONDS = 5;
 
 @ApiTags('Markets')
 @Controller('markets')
@@ -240,13 +249,21 @@ export class MarketsController {
   @ApiResponse({
     status: 200,
     description:
-      'Paginated markets list. Returns meta.totalPages alongside results. ' +
+      'Paginated markets list. Offset mode returns total/page/totalPages; ' +
+      'cursor mode (pagination=cursor) returns nextCursor/hasMore instead. ' +
       'limit is bounded to 1–100; out-of-range values return 400.',
   })
-  @ApiResponse({ status: 400, description: 'Invalid pagination parameters' })
+  @ApiResponse({
+    status: 400,
+    description: 'Invalid pagination parameters, or invalid/expired cursor',
+  })
   async listMarkets(
     @Query() query: ListMarketsDto,
-  ): Promise<PaginatedMarketsResponse> {
+  ): Promise<PaginatedMarketsResponse | CursorPaginatedMarketsResponse> {
+    if (usesCursorPagination(query)) {
+      return this.marketsService.findAllByCursor(query);
+    }
+
     const result = await this.marketsService.findAllFiltered(query);
     return {
       ...result,
@@ -282,14 +299,38 @@ export class MarketsController {
   @Get(':id')
   @Public()
   @ApiOperation({ summary: 'Fetch market by ID or on-chain ID' })
+  @ApiHeader({
+    name: 'If-None-Match',
+    description: 'ETag of a previous response; returns 304 when unchanged.',
+    required: false,
+  })
   @ApiResponse({
     status: 200,
     description: 'Market with nested creator profile',
     type: Market,
   })
+  @ApiResponse({ status: 304, description: 'Market unchanged' })
   @ApiResponse({ status: 404, description: 'Market not found' })
-  async getMarketById(@Param('id') id: string): Promise<Market> {
-    return this.marketsService.findByIdOrOnChainId(id);
+  async getMarketById(
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+    @Headers('if-none-match') ifNoneMatch?: string,
+  ): Promise<Market | undefined> {
+    const market = await this.marketsService.findByIdOrOnChainId(id);
+    const etag = this.marketsService.computeMarketEtag(market);
+
+    res.setHeader('ETag', etag);
+    res.setHeader(
+      'Cache-Control',
+      `${market.is_public ? 'public' : 'private'}, max-age=${MARKET_DETAIL_MAX_AGE_SECONDS}, must-revalidate`,
+    );
+
+    if (matchesIfNoneMatch(ifNoneMatch, etag)) {
+      res.status(HttpStatus.NOT_MODIFIED);
+      return undefined;
+    }
+
+    return market;
   }
 
   @Delete(':id')

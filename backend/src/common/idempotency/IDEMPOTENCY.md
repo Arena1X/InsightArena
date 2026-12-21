@@ -125,7 +125,7 @@ Idempotency keys are **scoped per user account**:
 
 - Two different users can use the same UUID independently
 - The server tracks keys by `(user_id, idempotency_key)`
-- Keys are stored indefinitely (currently; retention policy may change)
+- Keys expire after `IDEMPOTENCY_KEY_TTL_HOURS` (default: 24 hours)
 
 This means:
 
@@ -152,12 +152,10 @@ Idempotency is available on all state-changing endpoints:
 
 ### How Long Are Responses Cached?
 
-Responses are cached for the **lifetime of the key**. Currently, there is no expiration, so:
+Responses are cached for `IDEMPOTENCY_KEY_TTL_HOURS` (default: 24 hours) after the first request:
 
-- A replayed request within 1 second returns cached response
-- A replayed request within 1 year returns cached response
-
-Future versions may implement retention policies (e.g., cache for 24 hours).
+- A replayed request within the window returns the cached response
+- After the window the key is treated as new and the request is processed again
 
 ### Response Content
 
@@ -356,7 +354,7 @@ async function createPredictionIdempotently(data) {
 - Idempotency only applies to the **API layer**
   - External side effects (email, webhooks) may still occur multiple times
   - Smart retry clients and idempotency together prevent most duplicates
-- Keys are never expires (subject to change)
+- Keys only protect retries made within the expiry window
 - Idempotency is **opt-in**: omit the header for standard (non-idempotent) requests
 
 ## FAQ

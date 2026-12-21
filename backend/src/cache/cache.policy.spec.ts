@@ -1,4 +1,10 @@
-import { CACHE_NAMESPACE_TTL_MS, DEFAULT_TTL_MS } from './cache.policy';
+import { ConfigService } from '@nestjs/config';
+import {
+  CACHE_NAMESPACE_TTL_MS,
+  DEFAULT_TTL_MS,
+  cacheTtlEnvKey,
+  resolveCachePolicy,
+} from './cache.policy';
 
 describe('cache.policy', () => {
   describe('CACHE_NAMESPACE_TTL_MS', () => {
@@ -108,6 +114,65 @@ describe('cache.policy', () => {
       const categoryTtl = CACHE_NAMESPACE_TTL_MS['analytics:category'];
 
       expect(retentionTtl).toBeGreaterThan(categoryTtl);
+    });
+  });
+
+  describe('resolveCachePolicy', () => {
+    const configWith = (values: Record<string, unknown>) =>
+      ({ get: (key: string) => values[key] }) as unknown as ConfigService;
+
+    it('derives the environment variable name from the namespace', () => {
+      expect(cacheTtlEnvKey('analytics:platform-stats')).toBe(
+        'CACHE_TTL_ANALYTICS_PLATFORM_STATS_MS',
+      );
+    });
+
+    it('uses the configured TTL for a resource', () => {
+      const policy = resolveCachePolicy(
+        configWith({
+          CACHE_TTL_PUBLIC_MARKETS_MS: '5000',
+          CACHE_TTL_DEFAULT_MS: 7000,
+        }),
+      );
+
+      expect(policy.namespaceTtlMs['public:markets']).toBe(5000);
+      expect(policy.defaultTtlMs).toBe(7000);
+      expect(policy.namespaceTtlMs['analytics:category']).toBe(
+        CACHE_NAMESPACE_TTL_MS['analytics:category'],
+      );
+    });
+
+    it('falls back to the documented defaults when unset or blank', () => {
+      const policy = resolveCachePolicy(
+        configWith({ CACHE_TTL_PUBLIC_MARKETS_MS: ' ' }),
+      );
+
+      expect(policy).toEqual({
+        defaultTtlMs: DEFAULT_TTL_MS,
+        namespaceTtlMs: CACHE_NAMESPACE_TTL_MS,
+      });
+    });
+
+    it.each(['0', '-1', '1.5', 'abc', '60s', 'Infinity'])(
+      'rejects the invalid TTL "%s"',
+      (value) => {
+        expect(() =>
+          resolveCachePolicy(
+            configWith({ CACHE_TTL_PUBLIC_MARKETS_MS: value }),
+          ),
+        ).toThrow(/CACHE_TTL_PUBLIC_MARKETS_MS/);
+      },
+    );
+
+    it('reports every invalid variable at once', () => {
+      expect(() =>
+        resolveCachePolicy(
+          configWith({
+            CACHE_TTL_DEFAULT_MS: 'x',
+            CACHE_TTL_ANALYTICS_MARKET_MS: '0',
+          }),
+        ),
+      ).toThrow(/CACHE_TTL_DEFAULT_MS[\s\S]*CACHE_TTL_ANALYTICS_MARKET_MS/);
     });
   });
 });

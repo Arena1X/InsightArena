@@ -2,10 +2,10 @@ import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Notification, NotificationType } from './entities/notification.entity';
-import {
-  NotificationCategoryPreference,
-  NotificationCategory,
-} from './entities/notification-category-preference.entity';
+import { NotificationCategoryPreference } from './entities/notification-category-preference.entity';
+import { NotificationChannelPreference } from './entities/notification-channel-preference.entity';
+import { NotificationChannel } from './entities/notification-preference.entity';
+import { categoryForType, isChannelEnabled } from './channel-preferences';
 import { CreatorEvent } from '../matches/entities/creator-event.entity';
 import { Match } from '../matches/entities/match.entity';
 import { MatchPrediction } from '../matches/entities/match-prediction.entity';
@@ -20,6 +20,8 @@ export interface NotificationBatch {
     title: string;
     message: string;
     data?: Record<string, unknown>;
+    /** False when the notification is only kept for email digests. */
+    inApp?: boolean;
   }>;
 }
 
@@ -52,6 +54,8 @@ export class NotificationGeneratorService implements OnModuleDestroy {
     private readonly notificationsRepository: Repository<Notification>,
     @InjectRepository(NotificationCategoryPreference)
     private readonly categoryPreferencesRepository: Repository<NotificationCategoryPreference>,
+    @InjectRepository(NotificationChannelPreference)
+    private readonly channelPreferencesRepository: Repository<NotificationChannelPreference>,
     @InjectRepository(CreatorEvent)
     private readonly creatorEventRepository: Repository<CreatorEvent>,
     @InjectRepository(Match)
@@ -412,8 +416,8 @@ export class NotificationGeneratorService implements OnModuleDestroy {
   }
 
   /**
-   * Queue a notification after checking category preferences.
-   * If the user has disabled this category, the notification is skipped.
+   * Queue a notification after checking channel preferences.
+   * If the user has disabled every channel for this type, it is skipped.
    */
   private async queueNotification(notification: {
     userAddress: string;
@@ -422,22 +426,24 @@ export class NotificationGeneratorService implements OnModuleDestroy {
     message: string;
     data?: Record<string, unknown>;
   }): Promise<void> {
-    // Check category preference before queuing
-    const shouldQueue = await this.shouldQueueNotification(
+    // Check channel preferences before queuing
+    const channels = await this.getEnabledChannels(
       notification.userAddress,
       notification.type,
     );
 
-    if (!shouldQueue) {
+    if (!channels.inApp && !channels.email) {
       this.logger.debug(
-        `Notification skipped for ${notification.userAddress}: category disabled for ${notification.type}`,
+        `Notification skipped for ${notification.userAddress}: all channels disabled for ${notification.type}`,
       );
       return;
     }
 
     if (!this.claimNotificationKey(notification)) return;
 
-    this.notificationQueue.push({ notifications: [notification] });
+    this.notificationQueue.push({
+      notifications: [{ ...notification, inApp: channels.inApp }],
+    });
   }
 
   /**
@@ -457,8 +463,8 @@ export class NotificationGeneratorService implements OnModuleDestroy {
   }
 
   /**
-   * Queue a batch of notifications after filtering by category preferences.
-   * Only notifications for enabled categories are queued.
+   * Queue a batch of notifications after filtering by channel preferences.
+   * Only notifications with at least one enabled channel are queued.
    */
   private async queueBatchNotifications(
     notifications: Array<{
@@ -469,13 +475,13 @@ export class NotificationGeneratorService implements OnModuleDestroy {
       data?: Record<string, unknown>;
     }>,
   ): Promise<void> {
-    // Filter notifications based on category preferences
+    // Filter notifications based on channel preferences
     const filteredNotifications = (
       await this.filterNotificationsByPreferences(notifications)
     ).filter((notification) => this.claimNotificationKey(notification));
 
     if (filteredNotifications.length === 0) {
-      this.logger.debug('All notifications filtered out by category preferences');
+      this.logger.debug('All notifications filtered out by channel preferences');
       return;
     }
 
@@ -519,6 +525,7 @@ export class NotificationGeneratorService implements OnModuleDestroy {
       title: string;
       message: string;
       data?: Record<string, unknown>;
+      inApp?: boolean;
     }>,
   ): Promise<void> {
     if (notifications.length === 0) return;
@@ -530,6 +537,7 @@ export class NotificationGeneratorService implements OnModuleDestroy {
         title: n.title,
         message: n.message,
         data: n.data ?? null,
+        in_app: n.inApp ?? true,
       }),
     );
 
@@ -573,17 +581,6 @@ export class NotificationGeneratorService implements OnModuleDestroy {
         }
       }
 
-      // Check per-category preference for in_app channel
-      if (user?.id) {
-        const category = this.mapTypeToCategory(notificationType);
-        if (category) {
-          const catPref = await this.categoryPreferencesRepository.findOne({
-            where: { userId: user.id, category },
-          });
-          if (catPref && !catPref.in_app) return false;
-        }
-      }
-
       return true;
     } catch (error) {
       this.logger.error(
@@ -592,21 +589,6 @@ export class NotificationGeneratorService implements OnModuleDestroy {
       );
       return true;
     }
-  }
-
-  private mapTypeToCategory(
-    type: NotificationType,
-  ): NotificationCategory | null {
-    const map: Record<string, NotificationCategory> = {
-      [NotificationType.EventCreated]: NotificationCategory.EventCreated,
-      [NotificationType.MatchAdded]: NotificationCategory.MatchAdded,
-      [NotificationType.PredictionSubmitted]:
-        NotificationCategory.PredictionSubmitted,
-      [NotificationType.MatchResolved]: NotificationCategory.MatchResolved,
-      [NotificationType.WinnerVerified]: NotificationCategory.WinnerVerified,
-      [NotificationType.EventCancelled]: NotificationCategory.EventCancelled,
-    };
-    return map[type] ?? null;
   }
 
   /**
@@ -631,52 +613,53 @@ export class NotificationGeneratorService implements OnModuleDestroy {
   }
 
   /**
-   * Check if a notification should be queued based on category preferences.
-   * Returns true if the notification should be sent, false if it should be filtered out.
-   * Defaults to true (opt-in) if no preference is found or user doesn't exist.
+   * Resolve which channels the user accepts for this notification type.
+   * In-app stores a visible row; email stores the row the digest reads from.
+   * Uses the documented defaults (both on) if no preference is found, the
+   * user doesn't exist, or the lookup fails.
    */
-  private async shouldQueueNotification(
+  private async getEnabledChannels(
     userAddress: string,
     notificationType: NotificationType,
-  ): Promise<boolean> {
+  ): Promise<{ inApp: boolean; email: boolean }> {
+    let channelPrefs: NotificationChannelPreference[] = [];
+    let categoryPrefs: NotificationCategoryPreference[] = [];
+
     try {
       const userId = await this.getUserIdFromAddress(userAddress);
-      if (!userId) {
-        // User not found - default to sending notification
-        return true;
+      if (userId) {
+        const category = categoryForType(notificationType);
+        [channelPrefs, categoryPrefs] = await Promise.all([
+          this.channelPreferencesRepository.find({
+            where: { userId, type: notificationType },
+          }),
+          category
+            ? this.categoryPreferencesRepository.find({
+                where: { userId, category },
+              })
+            : [],
+        ]);
       }
-
-      const category = this.mapTypeToCategory(notificationType);
-      if (!category) {
-        // No category mapping - default to sending notification
-        return true;
-      }
-
-      // Check category preference
-      const catPref = await this.categoryPreferencesRepository.findOne({
-        where: { userId, category },
-      });
-
-      // If no preference exists, default to opt-in (true)
-      if (!catPref) {
-        return true;
-      }
-
-      // Check if in_app channel is enabled
-      return catPref.in_app;
     } catch (error) {
       this.logger.error(
-        `Error checking category preference for ${userAddress}`,
+        `Error checking channel preferences for ${userAddress}`,
         error,
       );
-      // On error, default to sending notification (safe fallback)
-      return true;
     }
+
+    const isEnabled = (channel: NotificationChannel) =>
+      isChannelEnabled(notificationType, channel, channelPrefs, categoryPrefs);
+
+    return {
+      inApp: isEnabled(NotificationChannel.IN_APP),
+      email: isEnabled(NotificationChannel.EMAIL),
+    };
   }
 
   /**
-   * Filter a batch of notifications based on each user's category preferences.
-   * Returns only notifications that should be sent according to user preferences.
+   * Filter a batch of notifications based on each user's channel preferences.
+   * Drops those with every channel disabled and records on the rest whether
+   * they are shown in-app.
    */
   private async filterNotificationsByPreferences(
     notifications: Array<{
@@ -693,6 +676,7 @@ export class NotificationGeneratorService implements OnModuleDestroy {
       title: string;
       message: string;
       data?: Record<string, unknown>;
+      inApp: boolean;
     }>
   > {
     const filtered: Array<{
@@ -701,18 +685,19 @@ export class NotificationGeneratorService implements OnModuleDestroy {
       title: string;
       message: string;
       data?: Record<string, unknown>;
+      inApp: boolean;
     }> = [];
 
     for (const notification of notifications) {
-      const shouldQueue = await this.shouldQueueNotification(
+      const channels = await this.getEnabledChannels(
         notification.userAddress,
         notification.type,
       );
-      if (shouldQueue) {
-        filtered.push(notification);
+      if (channels.inApp || channels.email) {
+        filtered.push({ ...notification, inApp: channels.inApp });
       } else {
         this.logger.debug(
-          `Notification filtered for ${notification.userAddress}: category disabled for ${notification.type}`,
+          `Notification filtered for ${notification.userAddress}: all channels disabled for ${notification.type}`,
         );
       }
     }

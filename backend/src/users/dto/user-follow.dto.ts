@@ -15,9 +15,11 @@ export class PaginationDto {
 export class UserFollowResponseDto {
   id: string;
   stellar_address: string;
-  username: string | null;
+  /** Omitted when the user has made it private. */
+  username?: string | null;
   avatar_url: string | null;
-  reputation_score: number;
+  /** Omitted when the user has made it private. */
+  reputation_score?: number;
 }
 
 export class FollowersListDto {

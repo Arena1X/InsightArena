@@ -1,4 +1,5 @@
 import { Expose } from 'class-transformer';
+import type { ProfileVisibilitySettings } from '../profile-visibility';
 
 export class UserResponseDto {
   @Expose()
@@ -42,4 +43,7 @@ export class UserResponseDto {
 
   @Expose()
   profile_completeness: number;
+
+  @Expose()
+  profile_visibility: ProfileVisibilitySettings;
 }

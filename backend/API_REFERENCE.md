@@ -22,6 +22,57 @@ Authentication: Bearer JWT (obtained via `POST /auth/verify`)
 
 ---
 
+## Error Responses
+
+Every error uses the same envelope:
+
+```json
+{
+  "success": false,
+  "error": {
+    "code": "VALIDATION_FAILED",
+    "message": "title should not be empty, end_time must be a valid ISO 8601 date string",
+    "details": [
+      "title should not be empty",
+      "end_time must be a valid ISO 8601 date string"
+    ]
+  },
+  "timestamp": "2026-01-01T00:00:00.000Z"
+}
+```
+
+- `code` is stable and machine-readable. Branch on it, not on `message`.
+- `message` is human-readable and may change.
+- `details` holds structured context, or `null` when there is none. It is always `null` for 5xx errors.
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `BAD_REQUEST` | 400 | Malformed or invalid request, or a 4xx status without its own code |
+| `VALIDATION_FAILED` | 400, 422 | Validation failed; `details` lists each error |
+| `UNAUTHORIZED` | 401 | Missing or invalid credentials |
+| `FORBIDDEN` | 403 | Not allowed to perform this action |
+| `NOT_FOUND` | 404 | Resource or route does not exist |
+| `METHOD_NOT_ALLOWED` | 405 | HTTP method not supported |
+| `REQUEST_TIMEOUT` | 408 | The request took too long |
+| `CONFLICT` | 409 | Conflicts with the current state of the resource |
+| `DUPLICATE_RECORD` | 409 | A record with the same unique values already exists |
+| `GONE` | 410 | Resource is no longer available |
+| `PAYLOAD_TOO_LARGE` | 413 | Request body exceeds the size limit |
+| `UNSUPPORTED_MEDIA_TYPE` | 415 | Unsupported content type or encoding |
+| `UNPROCESSABLE_ENTITY` | 422 | Well-formed request that cannot be processed |
+| `TOO_MANY_REQUESTS` | 429 | Rate limit exceeded |
+| `INTERNAL_SERVER_ERROR` | 5xx | Unexpected error |
+| `DATABASE_ERROR` | 500 | A database query failed |
+| `BAD_GATEWAY` | 502 | An upstream service returned an invalid response |
+| `SERVICE_UNAVAILABLE` | 503 | Temporarily unavailable |
+| `GATEWAY_TIMEOUT` | 504 | An upstream service timed out |
+
+Some endpoints return a more specific domain code instead, such as `MARKET_CLOSED` or `DUPLICATE_PREDICTION`.
+
+Request bodies are limited to 100 KB by default. Larger bodies return `413`; see [README.md](./README.md#request-body-size-limits) for how to configure the limit.
+
+---
+
 ## Authentication
 
 ### `POST /auth/challenge`
@@ -713,8 +764,10 @@ Query parameters:
 - `status` (`open`, `resolved`, `cancelled`)
 - `is_public` (`true` or `false`)
 - `search` (string)
+- `pagination` (`offset` or `cursor`; default: `cursor` when `cursor` is sent, otherwise `offset`)
+- `cursor` (string, the `nextCursor` of the previous page)
 
-Success response:
+Success response (offset mode, featured markets first):
 - `200 OK`
 ```json
 {
@@ -725,8 +778,21 @@ Success response:
 }
 ```
 
+Success response (cursor mode, newest first):
+- `200 OK`
+```json
+{
+  "data": [/* market list objects */],
+  "limit": number,
+  "nextCursor": "string | null",
+  "hasMore": boolean
+}
+```
+
+Start with `?pagination=cursor`, then pass `nextCursor` as `cursor` with the same filters until it is `null`. Cursors are opaque and expire after 24 hours.
+
 Error responses:
-- `400` on invalid query values
+- `400` on invalid query values, or an invalid or expired cursor
 - `500` on server error
 
 Example curl:
@@ -940,6 +1006,8 @@ curl http://localhost:3000/api/v1/markets/templates
 One-line description: Retrieve a market by ID or on-chain ID.
 
 Auth required: No
+
+Responses carry an `ETag`. Send it back as `If-None-Match` to get `304 Not Modified` with no body when the market is unchanged.
 
 Request body: none
 

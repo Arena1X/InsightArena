@@ -1,6 +1,8 @@
 import { Test } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import {
+  DEFAULT_CACHE_WARMING_CONCURRENCY,
+  DEFAULT_CACHE_WARMING_PRIORITY,
   getCacheWarmingStrategy,
   CacheWarmingStrategy,
 } from './cache-warming.config';
@@ -237,6 +239,63 @@ describe('cache-warming.config', () => {
 
       keys.forEach((key) => {
         expect(strategy).toHaveProperty(key);
+      });
+    });
+
+    describe('priority and concurrency', () => {
+      const strategyFor = (config: Record<string, string>) => {
+        jest
+          .spyOn(configService, 'get')
+          .mockImplementation(
+            (key: string) =>
+              ({
+                CACHE_WARMING_LEADERBOARD_TOP_N: '10,20',
+                CACHE_WARMING_LEADERBOARD_SEASON_IDS: '',
+                ...config,
+              })[key],
+          );
+        return getCacheWarmingStrategy(configService);
+      };
+
+      it('defaults to the documented order and concurrency', () => {
+        const strategy = strategyFor({});
+
+        expect(strategy.priority).toEqual(DEFAULT_CACHE_WARMING_PRIORITY);
+        expect(strategy.concurrency).toBe(DEFAULT_CACHE_WARMING_CONCURRENCY);
+      });
+
+      it('puts configured groups first and ignores unknown names', () => {
+        const { priority } = strategyFor({
+          CACHE_WARMING_PRIORITY: 'leaderboard, unknown, platform-statistics',
+        });
+
+        expect(priority).toEqual([
+          'leaderboard',
+          'platform-statistics',
+          'active-events',
+          'trending-events',
+          'popular-event-details',
+        ]);
+      });
+
+      it('never orders popular event details before the trending list', () => {
+        const { priority } = strategyFor({
+          CACHE_WARMING_PRIORITY: 'popular-event-details,leaderboard',
+        });
+
+        expect(priority).toEqual([
+          'leaderboard',
+          'active-events',
+          'trending-events',
+          'popular-event-details',
+          'platform-statistics',
+        ]);
+      });
+
+      it('never allows a concurrency below 1', () => {
+        expect(
+          strategyFor({ CACHE_WARMING_CONCURRENCY: '0.5' }).concurrency,
+        ).toBe(1);
       });
     });
   });

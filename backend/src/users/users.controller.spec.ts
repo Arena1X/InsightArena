@@ -118,6 +118,38 @@ describe('UsersController', () => {
       expect(result).not.toHaveProperty('updated_at');
     });
 
+    it('should omit a private field for other viewers', async () => {
+      jest.spyOn(service, 'findByAddress').mockResolvedValue({
+        ...mockUser,
+        profile_visibility: { reputation_score: 'private' },
+      });
+
+      const result = await controller.getPublicProfile(
+        mockUser.stellar_address,
+        { id: 'someone-else' } as User,
+      );
+
+      expect(result).not.toHaveProperty('reputation_score');
+      expect(result).toHaveProperty('username', mockUser.username);
+    });
+
+    it('should show the owner their own private fields', async () => {
+      jest.spyOn(service, 'findByAddress').mockResolvedValue({
+        ...mockUser,
+        profile_visibility: { reputation_score: 'private' },
+      });
+
+      const result = await controller.getPublicProfile(
+        mockUser.stellar_address,
+        mockUser,
+      );
+
+      expect(result).toHaveProperty(
+        'reputation_score',
+        mockUser.reputation_score,
+      );
+    });
+
     it('should throw NotFoundException when user not found', async () => {
       jest
         .spyOn(service, 'findByAddress')
@@ -170,6 +202,7 @@ describe('UsersController', () => {
       expect(service.findPublicPredictionsByAddress).toHaveBeenCalledWith(
         mockUser.stellar_address,
         { page: 1, limit: 20 },
+        undefined,
       );
       expect(result).toEqual(mockResult);
     });

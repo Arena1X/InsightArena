@@ -17,8 +17,9 @@ import { Public } from '../common/decorators/public.decorator';
 import { Scopes } from '../common/decorators/scopes.decorator';
 import { ApiKeyGuard } from '../common/guards/api-key.guard';
 import { CacheService } from '../cache/cache.service';
-import { ListMarketsDto } from './dto/list-markets.dto';
+import { ListMarketsDto, usesCursorPagination } from './dto/list-markets.dto';
 import {
+  CursorPaginatedPublicMarketsResponseDto,
   PaginatedPublicMarketsResponseDto,
   PublicMarketResponseDto,
 } from './dto/public-market-response.dto';
@@ -52,12 +53,15 @@ export class PublicMarketsController {
     description: 'Paginated public markets with sensitive fields omitted',
     type: PaginatedPublicMarketsResponseDto,
   })
+  @ApiResponse({ status: 400, description: 'Invalid or expired cursor' })
   @ApiResponse({ status: 401, description: 'Missing or invalid API key' })
   @ApiResponse({ status: 403, description: 'API key lacks public:read scope' })
   @ApiResponse({ status: 429, description: 'Public API rate limit exceeded' })
   async list(
     @Query() query: ListMarketsDto,
-  ): Promise<PaginatedPublicMarketsResponseDto> {
+  ): Promise<
+    PaginatedPublicMarketsResponseDto | CursorPaginatedPublicMarketsResponseDto
+  > {
     // Generate cache key based on query parameters
     const cacheKey = `list:${JSON.stringify(query)}`;
 
@@ -66,10 +70,10 @@ export class PublicMarketsController {
       this.CACHE_NAMESPACE,
       cacheKey,
       async () => {
-        const result = await this.marketsService.findAllFiltered({
-          ...query,
-          is_public: true,
-        });
+        const publicQuery = { ...query, is_public: true };
+        const result = usesCursorPagination(query)
+          ? await this.marketsService.findAllByCursor(publicQuery)
+          : await this.marketsService.findAllFiltered(publicQuery);
 
         return {
           ...result,

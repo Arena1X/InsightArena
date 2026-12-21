@@ -23,6 +23,7 @@ import {
   ApiOperation,
   ApiResponse,
   ApiBearerAuth,
+  ApiHeader,
 } from '@nestjs/swagger';
 import { ThrottleTier } from '../common/decorators/throttle-tier.decorator';
 import { PredictionsService } from './predictions.service';
@@ -73,6 +74,14 @@ export class PredictionsController {
   @ApiOperation({
     summary:
       'Submit a prediction on a market with optional slippage protection',
+  })
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    description:
+      'Unique key per logical submission, scoped to the authenticated user. ' +
+      'Retries with the same key and body replay the first result until the ' +
+      'key expires (IDEMPOTENCY_KEY_TTL_HOURS, default 24).',
+    required: true,
   })
   @ApiResponse({
     status: 201,

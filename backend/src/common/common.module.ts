@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
 import { CacheModule } from '@nestjs/cache-manager';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { JwtModule } from '@nestjs/jwt';
@@ -11,6 +11,7 @@ import { IdempotencyInterceptor } from './idempotency/idempotency.interceptor';
 import { OptionalIdempotencyInterceptor } from './idempotency/optional-idempotency.interceptor';
 import { FxRateService } from './fx-rate.service';
 import { FxRateController } from './fx-rate.controller';
+import { BodySizeLimitMiddleware } from './middleware/body-size-limit.middleware';
 
 @Module({
   imports: [
@@ -45,4 +46,8 @@ import { FxRateController } from './fx-rate.controller';
     FxRateService,
   ],
 })
-export class CommonModule {}
+export class CommonModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer.apply(BodySizeLimitMiddleware).forRoutes('*');
+  }
+}

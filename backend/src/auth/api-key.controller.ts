@@ -7,6 +7,7 @@ import {
   HttpStatus,
   Param,
   ParseUUIDPipe,
+  Patch,
   Post,
 } from '@nestjs/common';
 import {
@@ -22,7 +23,10 @@ import {
   ApiKeyListItemDto,
 } from './dto/api-key-response.dto';
 import { RotateApiKeyDto } from './dto/rotate-api-key.dto';
+import { SetApiKeyRateLimitDto } from './dto/set-api-key-rate-limit.dto';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
+import { Roles } from '../common/decorators/roles.decorator';
+import { Role } from '../common/enums/role.enum';
 import { User } from '../users/entities/user.entity';
 
 @ApiTags('API Keys')
@@ -123,5 +127,28 @@ export class ApiKeyController {
     @Body() dto: RotateApiKeyDto,
   ): Promise<ApiKeyCreatedResponseDto> {
     return this.apiKeyService.rotate(id, user.id, dto?.grace_period_ms);
+  }
+
+  /**
+   * Grant a key a higher rate limit, or clear the override with null.
+   * Admin only: key owners must not be able to raise their own ceiling.
+   */
+  @Patch(':id/rate-limit')
+  @Roles(Role.Admin)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Set an API key rate-limit override (admin only)' })
+  @ApiResponse({
+    status: 200,
+    description: 'Rate-limit override updated',
+    type: ApiKeyListItemDto,
+  })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  @ApiResponse({ status: 403, description: 'Caller is not an admin' })
+  @ApiResponse({ status: 404, description: 'Key not found' })
+  setRateLimit(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: SetApiKeyRateLimitDto,
+  ): Promise<ApiKeyListItemDto> {
+    return this.apiKeyService.setRateLimit(id, dto.rate_limit);
   }
 }

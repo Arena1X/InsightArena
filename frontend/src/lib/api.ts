@@ -946,3 +946,50 @@ export async function markAllNotificationsAsRead(
     options,
   );
 }
+
+// ---------------------------------------------------------------------------
+// Prediction slip batch submission
+// ---------------------------------------------------------------------------
+
+export interface BatchPredictionItem {
+  market_id: string;
+  chosen_outcome: string;
+  stake_amount_stroops: string;
+  clientIdempotencyKey: string;
+}
+
+export interface BatchPredictionRequest {
+  predictions: BatchPredictionItem[];
+  clientIdempotencyKey: string;
+  /** When false, valid items are placed even if others in the batch fail. */
+  atomic: boolean;
+}
+
+export interface BatchPredictionResult {
+  index: number;
+  market_id: string;
+  status: 'fulfilled' | 'rejected';
+  error?: string;
+}
+
+export interface BatchPredictionResponse {
+  results: BatchPredictionResult[];
+  succeeded: number;
+  failed: number;
+  atomic: boolean;
+}
+
+/** `POST /api/v1/predictions/batch` */
+export async function submitPredictionBatch(
+  batch: BatchPredictionRequest,
+  options: ApiOptions = {},
+): Promise<BatchPredictionResponse> {
+  const response = await apiClient.post<
+    BatchPredictionResponse | { data: BatchPredictionResponse }
+  >('/api/v1/predictions/batch', batch, {
+    ...options,
+    headers: { 'Idempotency-Key': batch.clientIdempotencyKey, ...options.headers },
+  });
+  // The backend wraps successful responses in a `{ success, data }` envelope.
+  return 'data' in response ? response.data : response;
+}

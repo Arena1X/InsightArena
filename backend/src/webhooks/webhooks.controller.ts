@@ -9,6 +9,7 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
+import { SkipThrottle } from '@nestjs/throttler';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { ApiKeyGuard } from '../common/guards/api-key.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
@@ -27,6 +28,8 @@ import { User } from '../users/entities/user.entity';
 
 @Controller('webhooks')
 @UseGuards(JwtAuthGuard, ApiKeyGuard)
+// ApiKeyGuard enforces the per-key limit; the global tier would cap overrides.
+@SkipThrottle()
 export class WebhooksController {
   constructor(private readonly webhooksService: WebhooksService) {}
 

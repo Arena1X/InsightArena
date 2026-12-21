@@ -109,3 +109,21 @@ export class PaginatedPublicMarketsResponseDto {
   @ApiProperty()
   totalPages: number;
 }
+
+export class CursorPaginatedPublicMarketsResponseDto {
+  @ApiProperty({ type: [PublicMarketResponseDto] })
+  data: PublicMarketResponseDto[];
+
+  @ApiProperty()
+  limit: number;
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: 'Cursor for the next page; null on the last page',
+  })
+  nextCursor: string | null;
+
+  @ApiProperty()
+  hasMore: boolean;
+}

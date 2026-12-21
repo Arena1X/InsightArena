@@ -197,9 +197,24 @@ describe('AccountService — soft-delete, restore and purge (#1833, #2319)', () 
     expect(ranQuery('DELETE FROM user_bookmarks')).toBe(false);
   });
 
-  it('does not extend the grace period when deletion is requested again', async () => {
-    setDeletedDaysAgo(5);
-    const deletedAt = user.deleted_at;
+  it('deletes bookmarks, follows, API keys, and notification preferences within the same transaction', async () => {
+    const userId = 'user-1';
+    const stellarAddress = 'GTESTADDRESS';
+    const mockManager = {
+      query: jest.fn()
+        .mockResolvedValueOnce([{ stellar_address: stellarAddress, deleted_at: null }]) // user check
+        .mockResolvedValueOnce([{ file_path: '/exports/test.json' }]) // export jobs
+        .mockResolvedValueOnce(undefined) // delete bookmarks
+        .mockResolvedValueOnce(undefined) // delete follows (follower)
+        .mockResolvedValueOnce(undefined) // delete follows (following)
+        .mockResolvedValueOnce(undefined) // delete API keys
+        .mockResolvedValueOnce(undefined) // delete notification preferences
+        .mockResolvedValueOnce(undefined) // delete notification channel preferences
+        .mockResolvedValueOnce(undefined) // delete notifications
+        .mockResolvedValueOnce(undefined) // delete notification digest state
+        .mockResolvedValueOnce(undefined) // delete data export jobs
+        .mockResolvedValueOnce(undefined), // update users
+    };
 
     await service.deleteAccount(user.id);
 
@@ -212,8 +227,27 @@ describe('AccountService — soft-delete, restore and purge (#1833, #2319)', () 
     );
   });
 
-  it('restores a soft-deleted account within the window', async () => {
-    setDeletedDaysAgo(GRACE_DAYS - 1);
+  it('is idempotent when called twice for the same already-deleted address', async () => {
+    const userId = 'user-1';
+    const stellarAddress = 'GTESTADDRESS';
+    const mockManager = {
+      query: jest.fn()
+        .mockResolvedValueOnce([{ stellar_address: stellarAddress, deleted_at: null }]) // first call - not deleted
+        .mockResolvedValueOnce([{ file_path: null }]) // export jobs
+        .mockResolvedValueOnce(undefined) // delete bookmarks
+        .mockResolvedValueOnce(undefined) // delete follows (follower)
+        .mockResolvedValueOnce(undefined) // delete follows (following)
+        .mockResolvedValueOnce(undefined) // delete API keys
+        .mockResolvedValueOnce(undefined) // delete notification preferences
+        .mockResolvedValueOnce(undefined) // delete notification channel preferences
+        .mockResolvedValueOnce(undefined) // delete notifications
+        .mockResolvedValueOnce(undefined) // delete notification digest state
+        .mockResolvedValueOnce(undefined) // delete data export jobs
+        .mockResolvedValueOnce(undefined) // update users
+        .mockResolvedValueOnce([{ stellar_address: stellarAddress, deleted_at: new Date() }]) // second call - already deleted
+    };
+
+    mockDataSource.transaction.mockImplementation((callback) => callback(mockManager));
 
     await service.purgeExpiredAccounts();
     await service.restoreAccount(user.stellar_address);

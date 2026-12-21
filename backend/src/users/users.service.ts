@@ -24,6 +24,12 @@ import {
 import { Market } from '../markets/entities/market.entity';
 import { Notification } from '../notifications/entities/notification.entity';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { UpdateProfileVisibilityDto } from './dto/update-profile-visibility.dto';
+import {
+  applyProfileVisibility,
+  canViewProfileField,
+  DEFAULT_PROFILE_VISIBILITY,
+} from './profile-visibility';
 import {
   UpdateUserPreferencesDto,
   UserPreferencesResponseDto,
@@ -214,12 +220,17 @@ export class UsersService {
   async findPublicPredictionsByAddress(
     stellar_address: string,
     dto: ListUserPredictionsDto,
+    viewerId?: string,
   ): Promise<PaginatedPublicUserPredictionsResponse> {
     const user = await this.findByAddress(stellar_address);
 
     const page = dto.page ?? 1;
     const limit = Math.min(dto.limit ?? 20, 50);
     const skip = (page - 1) * limit;
+
+    if (!canViewProfileField(user, 'predictions', viewerId)) {
+      return { data: [], total: 0, page, limit };
+    }
 
     const qb = this.predictionsRepository
       .createQueryBuilder('prediction')
@@ -304,11 +315,37 @@ export class UsersService {
     return this.usersRepository.save(user);
   }
 
-  async findUserCompetitions(address: string, dto: ListUserCompetitionsDto) {
+  /**
+   * Change which of the user's own profile fields other viewers can see.
+   * Fields not present in `dto` keep their current visibility.
+   */
+  async updateProfileVisibility(
+    userId: string,
+    dto: UpdateProfileVisibilityDto,
+  ): Promise<User> {
+    const user = await this.findById(userId);
+    const changes = Object.fromEntries(
+      Object.entries(dto).filter(([, visibility]) => visibility !== undefined),
+    );
+
+    user.profile_visibility = { ...user.profile_visibility, ...changes };
+
+    return this.usersRepository.save(user);
+  }
+
+  async findUserCompetitions(
+    address: string,
+    dto: ListUserCompetitionsDto,
+    viewerId?: string,
+  ) {
     const user = await this.findByAddress(address);
     const { page = 1, limit = 20, status } = dto;
     const skip = (page - 1) * limit;
     const now = new Date();
+
+    if (!canViewProfileField(user, 'competitions', viewerId)) {
+      return { data: [], total: 0, page, limit };
+    }
 
     const qb = this.participantsRepository
       .createQueryBuilder('participant')
@@ -342,6 +379,7 @@ export class UsersService {
   async findMarketsByAddress(
     stellar_address: string,
     dto: ListUserMarketsDto,
+    viewerId?: string,
   ): Promise<PaginatedUserMarketsResponse> {
     const user = await this.findByAddress(stellar_address);
     const page = dto.page ?? 1;
@@ -380,7 +418,12 @@ export class UsersService {
 
     qb.orderBy(sortColumn, sortDir).skip(skip).take(limit);
 
-    const [data, total] = await qb.getManyAndCount();
+    const [markets, total] = await qb.getManyAndCount();
+
+    const data = markets.map((market) => ({
+      ...market,
+      creator: applyProfileVisibility(market.creator, viewerId) as User,
+    }));
 
     return { data, total, page, limit };
   }
@@ -634,6 +677,7 @@ export class UsersService {
   async getFollowers(
     address: string,
     dto: PaginationDto,
+    viewerId?: string,
   ): Promise<FollowersListDto> {
     const user = await this.findByAddress(address);
     const page = dto.page ?? 1;
@@ -649,7 +693,9 @@ export class UsersService {
       .take(limit)
       .getManyAndCount();
 
-    const data = followers.map((f) => this.mapUserToFollowResponse(f.follower));
+    const data = followers.map((f) =>
+      this.mapUserToFollowResponse(f.follower, viewerId),
+    );
 
     return { data, total, page, limit };
   }
@@ -657,6 +703,7 @@ export class UsersService {
   async getFollowing(
     address: string,
     dto: PaginationDto,
+    viewerId?: string,
   ): Promise<FollowingListDto> {
     const user = await this.findByAddress(address);
     const page = dto.page ?? 1;
@@ -673,7 +720,7 @@ export class UsersService {
       .getManyAndCount();
 
     const data = following.map((f) =>
-      this.mapUserToFollowResponse(f.following),
+      this.mapUserToFollowResponse(f.following, viewerId),
     );
 
     return { data, total, page, limit };
@@ -700,13 +747,18 @@ export class UsersService {
     };
   }
 
-  private mapUserToFollowResponse(user: User): UserFollowResponseDto {
+  private mapUserToFollowResponse(
+    user: User,
+    viewerId?: string,
+  ): UserFollowResponseDto {
+    const visible = applyProfileVisibility(user, viewerId);
+
     return {
       id: user.id,
       stellar_address: user.stellar_address,
-      username: user.username,
+      username: visible.username,
       avatar_url: user.avatar_url,
-      reputation_score: user.reputation_score,
+      reputation_score: visible.reputation_score,
     };
   }
 
@@ -800,6 +852,7 @@ export class UsersService {
    *
    * Exclusions applied:
    *  - Predictions whose author has been soft-deleted (deleted_at IS NOT NULL).
+   *  - Predictions whose author has made their predictions private.
    *  - No block exclusion is applied because this codebase has no
    *    blocked-users model (no user_blocks table or is_blocked column).
    *    Add that filter here once the model is introduced.
@@ -836,35 +889,43 @@ export class UsersService {
       .where('prediction.userId IN (:...followedIds)', { followedIds })
       // Exclude predictions belonging to soft-deleted user accounts.
       .andWhere('author.deleted_at IS NULL')
+      .andWhere(
+        "COALESCE(author.profile_visibility ->> 'predictions', :defaultVisibility) = 'public'",
+        { defaultVisibility: DEFAULT_PROFILE_VISIBILITY.predictions },
+      )
       .orderBy('prediction.submitted_at', 'DESC')
       .skip(skip)
       .take(limit)
       .getManyAndCount();
 
-    const data: FeedItemDto[] = predictions.map((prediction) => ({
-      id: prediction.id,
-      chosen_outcome: prediction.chosen_outcome,
-      stake_amount_stroops: prediction.stake_amount_stroops,
-      payout_claimed: prediction.payout_claimed,
-      payout_amount_stroops: prediction.payout_amount_stroops,
-      tx_hash: prediction.tx_hash ?? null,
-      note: prediction.note ?? null,
-      submitted_at: prediction.submitted_at,
-      market: {
-        id: prediction.market.id,
-        title: prediction.market.title,
-        end_time: prediction.market.end_time,
-        resolved_outcome: prediction.market.resolved_outcome ?? null,
-        is_resolved: prediction.market.is_resolved,
-        is_cancelled: prediction.market.is_cancelled,
-      },
-      author: {
-        stellar_address: prediction.user.stellar_address,
-        username: prediction.user.username,
-        avatar_url: prediction.user.avatar_url,
-        reputation_score: prediction.user.reputation_score,
-      },
-    }));
+    const data: FeedItemDto[] = predictions.map((prediction) => {
+      const author = applyProfileVisibility(prediction.user, userId);
+
+      return {
+        id: prediction.id,
+        chosen_outcome: prediction.chosen_outcome,
+        stake_amount_stroops: prediction.stake_amount_stroops,
+        payout_claimed: prediction.payout_claimed,
+        payout_amount_stroops: prediction.payout_amount_stroops,
+        tx_hash: prediction.tx_hash ?? null,
+        note: prediction.note ?? null,
+        submitted_at: prediction.submitted_at,
+        market: {
+          id: prediction.market.id,
+          title: prediction.market.title,
+          end_time: prediction.market.end_time,
+          resolved_outcome: prediction.market.resolved_outcome ?? null,
+          is_resolved: prediction.market.is_resolved,
+          is_cancelled: prediction.market.is_cancelled,
+        },
+        author: {
+          stellar_address: prediction.user.stellar_address,
+          username: author.username,
+          avatar_url: prediction.user.avatar_url,
+          reputation_score: author.reputation_score,
+        },
+      };
+    });
 
     return { data, total, page, limit };
   }

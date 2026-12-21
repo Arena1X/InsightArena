@@ -2,10 +2,21 @@ import { Injectable } from '@nestjs/common';
 import { InjectThrottlerStorage, ThrottlerStorage } from '@nestjs/throttler';
 import { ConfigService } from '@nestjs/config';
 import { RateLimitStatusDto } from './dto/rate-limit-status.dto';
+import { ApiKey } from './entities/api-key.entity';
 
 interface TierConfig {
   limit: number;
   ttl: number;
+}
+
+/** Outcome of counting one request against an API key's limit. */
+export interface ApiKeyRateLimitUsage {
+  limit: number;
+  remaining: number;
+  resetSeconds: number;
+  isBlocked: boolean;
+  /** Seconds to wait before retrying; only meaningful when blocked. */
+  retryAfterSeconds: number;
 }
 
 @Injectable()
@@ -72,6 +83,41 @@ export class RateLimitService {
     }
 
     return result;
+  }
+
+  /**
+   * Effective request limit for an API key: max(key override, default tier).
+   * An override can only raise the ceiling, never lower it.
+   */
+  resolveApiKeyLimit(apiKey: Pick<ApiKey, 'rate_limit'>): number {
+    return Math.max(apiKey.rate_limit ?? 0, this.tiers.default.limit);
+  }
+
+  /**
+   * Counts one request against the key's own bucket, using its effective
+   * limit over the default tier's window.
+   */
+  async consumeForApiKey(
+    apiKey: Pick<ApiKey, 'id' | 'rate_limit'>,
+  ): Promise<ApiKeyRateLimitUsage> {
+    const { ttl } = this.tiers.default;
+    const limit = this.resolveApiKeyLimit(apiKey);
+
+    const record = await this.throttlerStorage.increment(
+      `throttle:default:api-key:${apiKey.id}`,
+      ttl,
+      limit,
+      ttl,
+      'default',
+    );
+
+    return {
+      limit,
+      remaining: Math.max(0, limit - record.totalHits),
+      resetSeconds: record.timeToExpire,
+      isBlocked: record.isBlocked,
+      retryAfterSeconds: record.timeToBlockExpire,
+    };
   }
 
   /**

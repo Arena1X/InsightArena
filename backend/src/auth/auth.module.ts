@@ -39,6 +39,6 @@ import { AuthAuditEvent } from './entities/auth-audit-event.entity';
   ],
   controllers: [AuthController, ApiKeyController],
   providers: [AuthService, ApiKeyService, JwtStrategy, RateLimitService],
-  exports: [AuthService, ApiKeyService, JwtModule],
+  exports: [AuthService, ApiKeyService, RateLimitService, JwtModule],
 })
 export class AuthModule {}

@@ -112,6 +112,28 @@ export class ApiKeyService {
   }
 
   /**
+   * Set (or, with null, clear) the rate-limit override of any user's key.
+   * Callers must restrict this to admins — owners cannot raise their own limit.
+   */
+  async setRateLimit(
+    id: string,
+    rateLimit: number | null,
+  ): Promise<ApiKeyListItemDto> {
+    const apiKey = await this.apiKeyRepository.findOne({ where: { id } });
+
+    if (!apiKey) {
+      throw new NotFoundException('API key not found');
+    }
+
+    apiKey.rate_limit = rateLimit;
+    const saved = await this.apiKeyRepository.save(apiKey);
+
+    this.logger.log(`API key rate limit set: id=${id} limit=${rateLimit}`);
+
+    return this.toListItem(saved);
+  }
+
+  /**
    * Validate a raw key sent via X-API-Key header.
    * Returns the matching ApiKey entity (with user relation) if valid.
    * Throws UnauthorizedException for all failure cases (to avoid leaking info).
@@ -212,6 +234,7 @@ export class ApiKeyService {
       key_prefix,
       key_hash,
       scopes: existing.scopes,
+      rate_limit: existing.rate_limit,
       expires_at: existing.expires_at,
       revoked_at: null,
       last_used_at: null,
@@ -277,6 +300,7 @@ export class ApiKeyService {
       rotated_at: k.rotated_at,
       grace_expires_at: k.grace_expires_at,
       replaced_by_id: k.replaced_by_id,
+      rate_limit: k.rate_limit,
       created_at: k.created_at,
     };
   }

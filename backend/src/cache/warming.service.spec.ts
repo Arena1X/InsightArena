@@ -19,6 +19,27 @@ describe('CacheWarmingService', () => {
   let analyticsService: { getCategoryAnalytics: jest.Mock };
   let leaderboardService: { getTopN: jest.Mock };
 
+  async function buildService(
+    overrides: Record<string, string>,
+  ): Promise<CacheWarmingService> {
+    const config = { ...baseConfig, ...overrides };
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        CacheWarmingService,
+        { provide: CACHE_MANAGER, useValue: cacheManager },
+        { provide: MarketsService, useValue: marketsService },
+        { provide: AnalyticsService, useValue: analyticsService },
+        { provide: LeaderboardService, useValue: leaderboardService },
+        {
+          provide: ConfigService,
+          useValue: { get: jest.fn((key: string) => config[key]) },
+        },
+      ],
+    }).compile();
+
+    return module.get(CacheWarmingService);
+  }
+
   const baseConfig: Record<string, string> = {
     CACHE_WARMING_TTL_SECONDS: '300',
     CACHE_WARMING_ACTIVE_EVENTS_LIMIT: '10',
@@ -200,5 +221,102 @@ describe('CacheWarmingService', () => {
 
     expect(result).toEqual({ warmed: [], failed: [] });
     expect(cacheManager.set).not.toHaveBeenCalled();
+  });
+
+  it('warms high-priority keys before low-priority ones', async () => {
+    const result = await service.warmFrequentlyAccessedData();
+
+    expect(result.warmed).toEqual([
+      CACHE_WARMING_KEYS.activeEvents,
+      CACHE_WARMING_KEYS.trendingEvents,
+      CACHE_WARMING_KEYS.popularEventDetail('popular-1'),
+      CACHE_WARMING_KEYS.popularEventDetail('popular-2'),
+      CACHE_WARMING_KEYS.leaderboardTopN(10, null),
+      CACHE_WARMING_KEYS.leaderboardTopN(20, null),
+      CACHE_WARMING_KEYS.platformStatistics,
+    ]);
+  });
+
+  it('follows the configured priority and finishes a group before the next', async () => {
+    const reordered = await buildService({
+      CACHE_WARMING_PRIORITY: 'leaderboard,platform-statistics',
+    });
+    let releaseLeaderboard: () => void = () => undefined;
+    leaderboardService.getTopN.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseLeaderboard = () => resolve([]);
+        }),
+    );
+
+    const cycle = reordered.warmFrequentlyAccessedData();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(leaderboardService.getTopN).toHaveBeenCalled();
+    expect(analyticsService.getCategoryAnalytics).not.toHaveBeenCalled();
+
+    releaseLeaderboard();
+    await cycle;
+
+    expect(
+      reordered.getLastWarmMetrics()?.batches.map((batch) => batch.group),
+    ).toEqual([
+      'leaderboard',
+      'platform-statistics',
+      'active-events',
+      'trending-events',
+      'popular-event-details',
+    ]);
+  });
+
+  it('keeps concurrent loads within the configured bound', async () => {
+    const bounded = await buildService({
+      CACHE_WARMING_CONCURRENCY: '2',
+      CACHE_WARMING_LEADERBOARD_TOP_N: '1,2,3,4,5,6',
+    });
+    let active = 0;
+    let maxActive = 0;
+    leaderboardService.getTopN.mockImplementation(async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setImmediate(resolve));
+      active--;
+      return [];
+    });
+
+    // A direct leaderboard refresh shares the bound with the warm cycle.
+    await Promise.all([
+      bounded.warmFrequentlyAccessedData(),
+      bounded.warmLeaderboard({ warmed: [], failed: [] }),
+    ]);
+
+    expect(leaderboardService.getTopN).toHaveBeenCalledTimes(12);
+    expect(maxActive).toBe(2);
+  });
+
+  it('records the duration and outcome of each batch', async () => {
+    expect(service.getLastWarmMetrics()).toBeNull();
+    analyticsService.getCategoryAnalytics.mockRejectedValueOnce(
+      new Error('db down'),
+    );
+
+    const result = await service.warmFrequentlyAccessedData();
+    const metrics = service.getLastWarmMetrics();
+
+    expect(metrics).toEqual({
+      ...result,
+      duration_ms: expect.any(Number),
+      batches: [
+        ['active-events', 1, 0],
+        ['trending-events', 1, 0],
+        ['popular-event-details', 2, 0],
+        ['leaderboard', 2, 0],
+        ['platform-statistics', 0, 1],
+      ].map(([group, warmed, failed]) => ({
+        group,
+        warmed,
+        failed,
+        duration_ms: expect.any(Number),
+      })),
+    });
   });
 });
