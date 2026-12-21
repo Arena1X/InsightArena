@@ -1,185 +1,200 @@
+import {
+  BadRequestException,
+  GoneException,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
+import { getDataSourceToken, getRepositoryToken } from '@nestjs/typeorm';
+import * as fs from 'fs/promises';
+import * as os from 'os';
+import * as path from 'path';
 import { AccountService } from './account.service';
-import { UsersService } from '../users/users.service';
-import { getRepositoryToken } from '@nestjs/typeorm';
-import { User } from '../users/entities/user.entity';
-import { Prediction } from '../predictions/entities/prediction.entity';
-import { Bookmark } from '../bookmarks/entities/bookmark.entity';
-import { Follow } from '../follows/entities/follow.entity';
-import { Achievement } from '../achievements/entities/achievement.entity';
-import { Notification } from '../notifications/entities/notification.entity';
+import { DataExportJob } from './entities/data-export-job.entity';
 
-describe('AccountService — user data export completeness (#1828)', () => {
-  let accountService: AccountService;
-  let usersService: UsersService;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-  const address = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
-  const otherAddress = 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+interface UserRow {
+  id: string;
+  stellar_address: string;
+  email: string | null;
+  deleted_at: Date | null;
+  purged_at: Date | null;
+}
 
-  const user = { id: 'user-1', address } as User;
-  const otherUser = { id: 'user-2', address: otherAddress } as User;
+const createService = async (
+  jobRepo: unknown,
+  dataSource: unknown,
+  config: Record<string, unknown> = {},
+): Promise<AccountService> => {
+  const module: TestingModule = await Test.createTestingModule({
+    providers: [
+      AccountService,
+      { provide: getRepositoryToken(DataExportJob), useValue: jobRepo },
+      { provide: getDataSourceToken(), useValue: dataSource },
+      {
+        provide: ConfigService,
+        useValue: {
+          get: jest.fn(
+            (key: string, fallback?: unknown) => config[key] ?? fallback,
+          ),
+        },
+      },
+    ],
+  }).compile();
+  return module.get(AccountService);
+};
 
-  const predictions = [{ id: 'p1', userId: user.id }] as Prediction[];
-  const bookmarks = [{ id: 'b1', userId: user.id }] as Bookmark[];
-  const follows = [{ id: 'f1', followerId: user.id, followingId: otherUser.id }] as Follow[];
-  const achievements = [{ id: 'a1', userId: user.id }] as Achievement[];
-  const notifications = [{ id: 'n1', userId: user.id }] as Notification[];
+describe('AccountService — user data export (#1828, #2319)', () => {
+  const user = { id: 'user-1', stellar_address: 'GUSER' };
+  const otherUser = { id: 'user-2', stellar_address: 'GOTHER' };
+  let exportDir: string;
 
-  const userRepository = {
-    findOne: jest.fn(async ({ where }: any) =>
-      where.address === address ? user : where.address === otherAddress ? otherUser : null,
-    ),
+  /** Rows per table, matched on the column the query filters by. */
+  const tables: Record<string, Record<string, string>[]> = {
+    users: [user, otherUser],
+    predictions: [
+      { id: 'p1', userId: user.id },
+      { id: 'p2', userId: otherUser.id },
+    ],
+    markets: [
+      { id: 'm1', creatorId: user.id },
+      { id: 'm2', creatorId: otherUser.id },
+    ],
+    user_bookmarks: [
+      { id: 'b1', user_id: user.id },
+      { id: 'b2', user_id: otherUser.id },
+    ],
+    notifications: [
+      { id: 'n1', user_address: user.stellar_address },
+      { id: 'n2', user_address: otherUser.stellar_address },
+    ],
   };
 
-  const predictionRepository = {
-    find: jest.fn(async ({ where }: any) =>
-      where.userId === user.id ? predictions : [],
-    ),
-  };
+  const query = jest.fn(async (sql: string, [param]: string[]) => {
+    const [, table, column] = /FROM (\w+)\s+WHERE "?(\w+)"? = \$1/.exec(sql)!;
+    return (tables[table] ?? []).filter((row) => row[column] === param);
+  });
 
-  const bookmarkRepository = {
-    find: jest.fn(async ({ where }: any) =>
-      where.userId === user.id ? bookmarks : [],
-    ),
-  };
-
-  const followRepository = {
-    find: jest.fn(async ({ where }: any) =>
-      where.followerId === user.id || where.followingId === user.id ? follows : [],
-    ),
-  };
-
-  const achievementRepository = {
-    find: jest.fn(async ({ where }: any) =>
-      where.userId === user.id ? achievements : [],
-    ),
-  };
-
-  const notificationRepository = {
-    find: jest.fn(async ({ where }: any) =>
-      where.userId === user.id ? notifications : [],
-    ),
+  const exportFor = async (userId: string) => {
+    const jobRepo = {
+      find: jest.fn().mockResolvedValue([{ id: 'job-1', user_id: userId }]),
+      update: jest.fn(),
+    };
+    const service = await createService(
+      jobRepo,
+      { query },
+      { EXPORT_DIR: exportDir },
+    );
+    await service.processExports();
+    expect(jobRepo.update).toHaveBeenLastCalledWith(
+      'job-1',
+      expect.objectContaining({ status: 'ready' }),
+    );
+    return JSON.parse(
+      await fs.readFile(path.join(exportDir, 'job-1.json'), 'utf8'),
+    );
   };
 
   beforeEach(async () => {
-    jest.clearAllMocks();
-
-    const module: TestingModule = await Test.createTestingModule({
-      providers: [
-        AccountService,
-        UsersService,
-        { provide: getRepositoryToken(User), useValue: userRepository },
-        { provide: getRepositoryToken(Prediction), useValue: predictionRepository },
-        { provide: getRepositoryToken(Bookmark), useValue: bookmarkRepository },
-        { provide: getRepositoryToken(Follow), useValue: followRepository },
-        { provide: getRepositoryToken(Achievement), useValue: achievementRepository },
-        { provide: getRepositoryToken(Notification), useValue: notificationRepository },
-      ],
-    }).compile();
-
-    accountService = module.get<AccountService>(AccountService);
-    usersService = module.get<UsersService>(UsersService);
+    exportDir = await fs.mkdtemp(path.join(os.tmpdir(), 'account-export-'));
   });
 
-  it('gatherUserData includes predictions, bookmarks, and follows when data exists', async () => {
-    const data = await usersService.gatherUserData(address);
+  afterEach(() => fs.rm(exportDir, { recursive: true, force: true }));
 
-    expect(data).toBeDefined();
-    expect(data.predictions).toEqual(predictions);
-    expect(data.bookmarks).toEqual(bookmarks);
-    expect(data.follows).toEqual(follows);
+  it("contains the user's own data only", async () => {
+    const data = await exportFor(user.id);
+
+    expect(data.profile.id).toBe(user.id);
+    expect(data.predictions).toEqual([{ id: 'p1', userId: user.id }]);
+    expect(data.markets_created).toEqual([{ id: 'm1', creatorId: user.id }]);
+    expect(data.bookmarks).toEqual([{ id: 'b1', user_id: user.id }]);
+    expect(data.notifications).toEqual([
+      { id: 'n1', user_address: user.stellar_address },
+    ]);
+    expect(JSON.stringify(data)).not.toContain(otherUser.id);
+    expect(JSON.stringify(data)).not.toContain(otherUser.stellar_address);
   });
 
-  it('gatherUserData enumerates every related entity type when data exists', async () => {
-    const data = await usersService.gatherUserData(address);
+  it('includes every section, empty when the user has no activity in it', async () => {
+    const data = await exportFor(user.id);
 
-    expect(data.predictions).toEqual(predictions);
-    expect(data.bookmarks).toEqual(bookmarks);
-    expect(data.follows).toEqual(follows);
-    expect(data.achievements).toEqual(achievements);
-    expect(data.notifications).toEqual(notifications);
-  });
-
-  it('gatherUserData returns a well-formed empty section for categories with no activity', async () => {
-    const data = await usersService.gatherUserData(otherAddress);
-
-    expect(data).toBeDefined();
-    expect(Array.isArray(data.predictions)).toBe(true);
-    expect(data.predictions).toEqual([]);
-    expect(Array.isArray(data.bookmarks)).toBe(true);
-    expect(data.bookmarks).toEqual([]);
-    expect(Array.isArray(data.follows)).toBe(true);
-    expect(data.follows).toEqual([]);
-    expect(Array.isArray(data.achievements)).toBe(true);
+    for (const section of AccountService.EXPORT_SECTIONS) {
+      expect(Array.isArray(data[section])).toBe(true);
+    }
     expect(data.achievements).toEqual([]);
-    expect(Array.isArray(data.notifications)).toBe(true);
-    expect(data.notifications).toEqual([]);
-  });
-
-  it('exportUserData does not include another user\'s data when queried for a specific address', async () => {
-    const data = await accountService.exportUserData(address);
-
-    expect(data).toBeDefined();
-    expect(data.predictions).toEqual(predictions);
-    expect(data.bookmarks).toEqual(bookmarks);
-    expect(data.follows).toEqual(follows);
-    expect(data.achievements).toEqual(achievements);
-    expect(data.notifications).toEqual(notifications);
-
-    expect(data.predictions).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ userId: otherUser.id })]),
-    );
-    expect(data.bookmarks).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ userId: otherUser.id })]),
-    );
   });
 });
 
-describe('AccountService — account deletion cascade (#1833)', () => {
-  let accountService: AccountService;
-  let mockDataSource: any;
-  let mockJobRepo: any;
-  let mockConfigService: any;
+describe('AccountService — soft-delete, restore and purge (#1833, #2319)', () => {
+  const GRACE_DAYS = 14;
+  let service: AccountService;
+  let user: UserRow;
+  let query: jest.Mock;
+
+  const ranQuery = (text: string) =>
+    query.mock.calls.some(([sql]) => (sql as string).includes(text));
+
+  const setDeletedDaysAgo = (days: number) => {
+    user.deleted_at = new Date(Date.now() - days * DAY_MS);
+  };
 
   beforeEach(async () => {
-    jest.clearAllMocks();
-
-    mockDataSource = {
-      transaction: jest.fn(),
-      query: jest.fn(),
+    user = {
+      id: 'user-1',
+      stellar_address: 'GUSER',
+      email: 'user@example.com',
+      deleted_at: null,
+      purged_at: null,
     };
 
-    mockJobRepo = {
-      create: jest.fn(),
-      save: jest.fn(),
-      findOne: jest.fn(),
-      find: jest.fn(),
-      delete: jest.fn(),
-    };
+    /** In-memory stand-in for the single `users` row the service works on. */
+    query = jest.fn(async (sql: string, params: unknown[]) => {
+      const isExpired = (graceDays: unknown) =>
+        user.deleted_at !== null &&
+        user.deleted_at.getTime() <= Date.now() - Number(graceDays) * DAY_MS;
 
-    mockConfigService = {
-      get: jest.fn(),
-    };
+      if (sql.includes('SELECT id FROM users')) {
+        return isExpired(params[0]) && !user.purged_at ? [{ id: user.id }] : [];
+      }
+      if (sql.includes('FROM users WHERE stellar_address')) {
+        return params[0] === user.stellar_address
+          ? [{ ...user, grace_expired: isExpired(params[1]) }]
+          : [];
+      }
+      if (sql.includes('FROM users WHERE id')) {
+        return params[0] === user.id ? [{ ...user }] : [];
+      }
+      if (sql.includes('SET deleted_at = NOW()')) user.deleted_at = new Date();
+      if (sql.includes('SET deleted_at = NULL')) user.deleted_at = null;
+      if (sql.includes('purged_at = NOW()')) {
+        user.purged_at = new Date();
+        user.email = null;
+      }
+      return [];
+    });
 
-    const module: TestingModule = await Test.createTestingModule({
-      providers: [
-        AccountService,
-        {
-          provide: getRepositoryToken(DataExportJob),
-          useValue: mockJobRepo,
-        },
-        {
-          provide: 'DataSource',
-          useValue: mockDataSource,
-        },
-        {
-          provide: ConfigService,
-          useValue: mockConfigService,
-        },
-      ],
-    }).compile();
+    service = await createService(
+      {},
+      {
+        query,
+        transaction: jest.fn((run: (manager: unknown) => unknown) =>
+          run({ query }),
+        ),
+      },
+      { ACCOUNT_DELETION_GRACE_DAYS: GRACE_DAYS },
+    );
+  });
 
-    accountService = module.get<AccountService>(AccountService);
+  it('soft-deletes without removing data, and ends the login sessions', async () => {
+    await service.deleteAccount(user.id);
+
+    expect(user.deleted_at).toBeInstanceOf(Date);
+    expect(user.purged_at).toBeNull();
+    expect(user.email).toBe('user@example.com');
+    expect(ranQuery('DELETE FROM refresh_tokens')).toBe(true);
+    expect(ranQuery('DELETE FROM user_bookmarks')).toBe(false);
   });
 
   it('deletes bookmarks, follows, API keys, and notification preferences within the same transaction', async () => {
@@ -201,29 +216,14 @@ describe('AccountService — account deletion cascade (#1833)', () => {
         .mockResolvedValueOnce(undefined), // update users
     };
 
-    mockDataSource.transaction.mockImplementation((callback) => callback(mockManager));
+    await service.deleteAccount(user.id);
 
-    await accountService.deleteAccount(userId);
+    expect(user.deleted_at).toBe(deletedAt);
+  });
 
-    expect(mockManager.query).toHaveBeenCalledWith(
-      expect.stringContaining('DELETE FROM user_bookmarks'),
-      [userId]
-    );
-    expect(mockManager.query).toHaveBeenCalledWith(
-      expect.stringContaining('DELETE FROM user_follows WHERE follower_id'),
-      [userId]
-    );
-    expect(mockManager.query).toHaveBeenCalledWith(
-      expect.stringContaining('DELETE FROM user_follows WHERE following_id'),
-      [userId]
-    );
-    expect(mockManager.query).toHaveBeenCalledWith(
-      expect.stringContaining('DELETE FROM api_keys'),
-      [userId]
-    );
-    expect(mockManager.query).toHaveBeenCalledWith(
-      expect.stringContaining('DELETE FROM notification_preferences'),
-      [userId]
+  it('throws when the account to delete does not exist', async () => {
+    await expect(service.deleteAccount('missing')).rejects.toThrow(
+      NotFoundException,
     );
   });
 
@@ -249,40 +249,63 @@ describe('AccountService — account deletion cascade (#1833)', () => {
 
     mockDataSource.transaction.mockImplementation((callback) => callback(mockManager));
 
-    // First call - should delete
-    await accountService.deleteAccount(userId);
+    await service.purgeExpiredAccounts();
+    await service.restoreAccount(user.stellar_address);
 
-    // Second call - should not throw and return early
-    await expect(accountService.deleteAccount(userId)).resolves.not.toThrow();
+    expect(user.deleted_at).toBeNull();
+    expect(user.email).toBe('user@example.com');
   });
 
-  it('rolls back transaction if deletion fails partway through', async () => {
-    const userId = 'user-1';
-    const stellarAddress = 'GTESTADDRESS';
-    const mockManager = {
-      query: jest.fn()
-        .mockResolvedValueOnce([{ stellar_address: stellarAddress, deleted_at: null }]) // user check
-        .mockResolvedValueOnce([{ file_path: null }]) // export jobs
-        .mockResolvedValueOnce(undefined) // delete bookmarks
-        .mockRejectedValueOnce(new Error('Database error')), // delete follows fails
-    };
+  it('refuses to restore after the window', async () => {
+    setDeletedDaysAgo(GRACE_DAYS + 1);
 
-    mockDataSource.transaction.mockImplementation(async (callback) => {
-      try {
-        await callback(mockManager);
-      } catch (error) {
-        // Transaction should roll back
-        throw error;
-      }
-    });
-
-    await expect(accountService.deleteAccount(userId)).rejects.toThrow('Database error');
-
-    // Verify that the user was not marked as deleted due to rollback
-    expect(mockManager.query).not.toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE users'),
-      expect.anything()
+    await expect(service.restoreAccount(user.stellar_address)).rejects.toThrow(
+      GoneException,
     );
+    expect(user.deleted_at).not.toBeNull();
+  });
+
+  it('refuses to restore an account that is not deleted', async () => {
+    await expect(service.restoreAccount(user.stellar_address)).rejects.toThrow(
+      BadRequestException,
+    );
+  });
+
+  it('purges personal data once the window has passed', async () => {
+    setDeletedDaysAgo(GRACE_DAYS + 1);
+
+    await service.purgeExpiredAccounts();
+
+    expect(user.purged_at).toBeInstanceOf(Date);
+    expect(user.email).toBeNull();
+    for (const table of [
+      'user_bookmarks',
+      'user_follows WHERE follower_id',
+      'user_follows WHERE following_id',
+      'api_keys',
+      'notification_preferences',
+      'notifications',
+      'data_export_jobs',
+    ]) {
+      expect(ranQuery(`DELETE FROM ${table}`)).toBe(true);
+    }
+  });
+
+  it('does not mark the account purged when removing its data fails', async () => {
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation();
+    setDeletedDaysAgo(GRACE_DAYS + 1);
+    const runQuery = query.getMockImplementation()!;
+    query.mockImplementation((sql: string, params: unknown[]) =>
+      sql.includes('DELETE FROM user_follows')
+        ? Promise.reject(new Error('Database error'))
+        : runQuery(sql, params),
+    );
+
+    await service.purgeExpiredAccounts();
+
+    expect(user.purged_at).toBeNull();
+    expect(error).toHaveBeenCalled();
+    error.mockRestore();
   });
 });
 
@@ -315,7 +338,7 @@ describe('AccountService — export status polling (#1834)', () => {
           useValue: mockJobRepo,
         },
         {
-          provide: 'DataSource',
+          provide: getDataSourceToken(),
           useValue: mockDataSource,
         },
         {

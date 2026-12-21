@@ -1,4 +1,5 @@
 import {
+  ForbiddenException,
   Injectable,
   UnauthorizedException,
   Logger,
@@ -228,10 +229,14 @@ export class AuthService implements OnModuleInit {
     return { access_token, refresh_token };
   }
 
-  async verifySignature(
+  /**
+   * Verifies that the caller controls `stellar_address` by checking the signed
+   * challenge, and consumes the challenge. Does not load or create a user.
+   */
+  verifyWalletOwnership(
     stellar_address: string,
     signed_challenge: string,
-  ): Promise<User> {
+  ): void {
     this.logger.debug(`Verifying challenge for ${stellar_address}`);
 
     // Find a valid, unused challenge for this address
@@ -268,6 +273,13 @@ export class AuthService implements OnModuleInit {
 
     // Mark nonce as used (replay prevention)
     entry.used = true;
+  }
+
+  async verifySignature(
+    stellar_address: string,
+    signed_challenge: string,
+  ): Promise<User> {
+    this.verifyWalletOwnership(stellar_address, signed_challenge);
 
     // Upsert the user record, keyed on the canonical address form
     const address = normalizeStellarAddress(stellar_address);
@@ -276,6 +288,18 @@ export class AuthService implements OnModuleInit {
     });
     const isNewUser = !user;
     if (!user) {
+      const deletedUser = await this.usersRepository.findOne({
+        where: { stellar_address: address },
+        withDeleted: true,
+      });
+      if (deletedUser) {
+        throw new ForbiddenException(
+          deletedUser.purged_at
+            ? 'This account has been deleted'
+            : 'This account is scheduled for deletion. Restore it to log in again.',
+        );
+      }
+
       this.logger.debug(`Creating new user for ${address}`);
       user = this.usersRepository.create({ stellar_address: address });
     }
@@ -294,15 +318,21 @@ export class AuthService implements OnModuleInit {
     return user;
   }
 
-  /** Finds the most recent valid (non-expired) challenge for a given address. */
+  /**
+   * Finds a valid (non-expired) challenge for a given address. Unused ones are
+   * preferred, so a blocked login doesn't prevent signing a new challenge to
+   * restore the account.
+   */
   private findValidChallengeForAddress(stellar_address: string): string | null {
     const now = Date.now();
+    let usedChallenge: string | null = null;
     for (const [key, entry] of this.challengeCache.entries()) {
       if (key.endsWith(`:${stellar_address}`) && now <= entry.expiresAt) {
-        return key;
+        if (!entry.used) return key;
+        usedChallenge ??= key;
       }
     }
-    return null;
+    return usedChallenge;
   }
 
   /**

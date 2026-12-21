@@ -102,4 +102,8 @@ export class User {
 
   @DeleteDateColumn({ name: 'deleted_at' })
   deleted_at: Date | null;
+
+  /** Set once a soft-deleted account's grace period ended and its data was purged. */
+  @Column({ type: 'timestamp', nullable: true })
+  purged_at: Date | null;
 }

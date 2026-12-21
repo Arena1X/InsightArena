@@ -4,14 +4,21 @@ import { BroadcastQueueService } from './broadcast-queue.service';
 const makeFakeServer = () => {
   const sockets = new Map<
     string,
-    { emit: jest.Mock; conn: { writeBuffer: unknown[] } }
+    {
+      id: string;
+      emit: jest.Mock;
+      disconnect: jest.Mock;
+      conn: { writeBuffer: unknown[]; close: jest.Mock };
+    }
   >();
   return {
     sockets: { sockets },
     _addSocket: (id: string) => {
       const socket = {
+        id,
         emit: jest.fn(),
-        conn: { writeBuffer: [] as unknown[] },
+        disconnect: jest.fn(),
+        conn: { writeBuffer: [] as unknown[], close: jest.fn() },
       };
       sockets.set(id, socket);
       return socket;
@@ -28,6 +35,7 @@ describe('BroadcastQueueService', () => {
         const values: Record<string, number> = {
           BROADCAST_QUEUE_MAX_SIZE: 3,
           BROADCAST_QUEUE_FLUSH_MS: 50,
+          BROADCAST_QUEUE_MAX_SATURATION_MS: 5000,
         };
         return values[key];
       },
@@ -217,6 +225,93 @@ describe('BroadcastQueueService', () => {
         ['ev', { v: 3 }],
         ['ev', { v: 4 }],
       ]);
+
+      jest.useRealTimers();
+    });
+
+    it('delivers only the latest odds per market once a slow client drains', () => {
+      jest.useFakeTimers();
+      const server = makeFakeServer();
+      const socket = server._addSocket('slow');
+      stall(socket);
+
+      for (let v = 1; v <= 20; v++) {
+        for (const market of ['m1', 'm2']) {
+          service.enqueue(
+            server as never,
+            'slow',
+            `odds:${market}`,
+            'odds:update',
+            { market, v },
+          );
+        }
+        jest.advanceTimersByTime(50);
+      }
+      expect(service.getQueueDepth('slow')).toBe(2);
+
+      socket.conn.writeBuffer = [];
+      jest.advanceTimersByTime(50);
+
+      expect(socket.emit.mock.calls).toEqual([
+        ['odds:update', { market: 'm1', v: 20 }],
+        ['odds:update', { market: 'm2', v: 20 }],
+      ]);
+
+      jest.useRealTimers();
+    });
+
+    it('disconnects a client that stays saturated past the threshold', () => {
+      jest.useFakeTimers();
+      const server = makeFakeServer();
+      const socket = server._addSocket('slow');
+      stall(socket);
+
+      service.enqueue(server as never, 'slow', 'k1', 'ev', { v: 1 });
+      jest.advanceTimersByTime(4900);
+      expect(socket.disconnect).not.toHaveBeenCalled();
+
+      jest.advanceTimersByTime(200);
+
+      expect(socket.disconnect).toHaveBeenCalledTimes(1);
+      expect(socket.disconnect).toHaveBeenCalledWith(true);
+      expect(socket.conn.close).toHaveBeenCalledWith(true);
+      expect(service.getQueueDepth('slow')).toBe(0);
+      expect(service.getMetrics().disconnected).toBe(1);
+
+      jest.useRealTimers();
+    });
+
+    it('restarts the saturation window when the client drains in between', () => {
+      jest.useFakeTimers();
+      const server = makeFakeServer();
+      const socket = server._addSocket('slow');
+
+      for (let round = 0; round < 3; round++) {
+        stall(socket);
+        service.enqueue(server as never, 'slow', 'k1', 'ev', { round });
+        jest.advanceTimersByTime(3000);
+        socket.conn.writeBuffer = [];
+        jest.advanceTimersByTime(50);
+      }
+
+      expect(socket.disconnect).not.toHaveBeenCalled();
+      expect(socket.emit).toHaveBeenCalledTimes(3);
+
+      jest.useRealTimers();
+    });
+
+    it('delivers to sockets of a namespaced gateway', () => {
+      jest.useFakeTimers();
+      const server = makeFakeServer();
+      const socket = server._addSocket('socket-1');
+
+      // A Namespace exposes the socket map directly as `sockets`.
+      service.enqueue(server.sockets as never, 'socket-1', 'k1', 'ev', {
+        v: 1,
+      });
+      jest.advanceTimersByTime(50);
+
+      expect(socket.emit).toHaveBeenCalledWith('ev', { v: 1 });
 
       jest.useRealTimers();
     });

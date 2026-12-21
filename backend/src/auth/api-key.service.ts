@@ -168,6 +168,11 @@ export class ApiKeyService {
       throw new UnauthorizedException('Invalid API key');
     }
 
+    // The owner relation is null when their account is soft-deleted.
+    if (matched.user === null) {
+      throw new UnauthorizedException('Invalid API key');
+    }
+
     if (matched.revoked_at) {
       throw new UnauthorizedException('API key has been revoked');
     }

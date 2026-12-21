@@ -52,6 +52,7 @@ describe('Auth E2E — challenge → verify flow', () => {
 
   let mockUsersRepository: {
     findOneBy: jest.Mock;
+    findOne: jest.Mock;
     create: jest.Mock;
     save: jest.Mock;
   };
@@ -90,6 +91,7 @@ describe('Auth E2E — challenge → verify flow', () => {
   beforeAll(async () => {
     mockUsersRepository = {
       findOneBy: jest.fn(),
+      findOne: jest.fn(),
       create: jest.fn(),
       save: jest.fn(),
     };

@@ -1,7 +1,10 @@
 import { Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventsGateway } from './events.gateway';
-import { BroadcastQueueService } from './broadcast-queue.service';
+import {
+  BroadcastQueueService,
+  resolveNamespace,
+} from './broadcast-queue.service';
 import { PredictionStatsDto } from '../markets/dto/prediction-stats.dto';
 
 export interface OddsUpdatePayload {
@@ -210,7 +213,9 @@ export class OddsBroadcasterService implements OnModuleDestroy {
    */
   private emit(marketId: string, payload: OddsUpdatePayload): void {
     const room = `market:${marketId}`;
-    const socketIds = this.gateway.server.sockets.adapter.rooms.get(room);
+    const socketIds = resolveNamespace(this.gateway.server).adapter.rooms.get(
+      room,
+    );
 
     if (socketIds) {
       for (const socketId of socketIds) {

@@ -30,4 +30,26 @@ describe('HttpExternalResultFeedClient', () => {
       { headers: { Authorization: 'Bearer secret' } },
     );
   });
+
+  it('reads the URL and credential of a named source', async () => {
+    const values: Record<string, string> = {
+      MATCH_RESULTS_SOURCE_SPORT_RADAR_URL: 'https://radar.test/results',
+      MATCH_RESULTS_SOURCE_SPORT_RADAR_CREDENTIAL: 'radar-secret',
+    };
+    const config = {
+      getOrThrow: jest.fn((key: string) => values[key]),
+      get: jest.fn((key: string) => values[key]),
+    } as unknown as ConfigService;
+    const http = {
+      get: jest.fn(() => of({ data: [] })),
+    } as unknown as HttpService;
+
+    await new HttpExternalResultFeedClient(http, config).fetchResults(
+      'sport-radar',
+    );
+
+    expect(http.get).toHaveBeenCalledWith('https://radar.test/results', {
+      headers: { Authorization: 'Bearer radar-secret' },
+    });
+  });
 });
