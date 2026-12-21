@@ -4,6 +4,8 @@ import { Repository } from 'typeorm';
 import { NotificationGeneratorService } from './notification-generator.service';
 import { Notification, NotificationType } from './entities/notification.entity';
 import { NotificationCategoryPreference } from './entities/notification-category-preference.entity';
+import { NotificationChannelPreference } from './entities/notification-channel-preference.entity';
+import { NotificationChannel } from './entities/notification-preference.entity';
 import { CreatorEvent } from '../matches/entities/creator-event.entity';
 import { Match } from '../matches/entities/match.entity';
 import { MatchPrediction } from '../matches/entities/match-prediction.entity';
@@ -17,6 +19,8 @@ describe('NotificationGeneratorService', () => {
   let matchRepository: Repository<Match>;
   let matchPredictionRepository: Repository<MatchPrediction>;
   let userRepository: Repository<User>;
+  let categoryPreferencesRepository: Repository<NotificationCategoryPreference>;
+  let channelPreferencesRepository: Repository<NotificationChannelPreference>;
 
   const mockUser: User = {
     id: 'user-1',
@@ -76,7 +80,13 @@ describe('NotificationGeneratorService', () => {
         {
           provide: getRepositoryToken(NotificationCategoryPreference),
           useValue: {
-            findOne: jest.fn().mockResolvedValue(null),
+            find: jest.fn().mockResolvedValue([]),
+          },
+        },
+        {
+          provide: getRepositoryToken(NotificationChannelPreference),
+          useValue: {
+            find: jest.fn().mockResolvedValue([]),
           },
         },
         {
@@ -130,6 +140,12 @@ describe('NotificationGeneratorService', () => {
       getRepositoryToken(MatchPrediction),
     );
     userRepository = module.get<Repository<User>>(getRepositoryToken(User));
+    categoryPreferencesRepository = module.get<
+      Repository<NotificationCategoryPreference>
+    >(getRepositoryToken(NotificationCategoryPreference));
+    channelPreferencesRepository = module.get<
+      Repository<NotificationChannelPreference>
+    >(getRepositoryToken(NotificationChannelPreference));
   });
 
   it('should be defined', () => {
@@ -477,108 +493,100 @@ describe('NotificationGeneratorService', () => {
   });
 
   describe('Category Preference Enforcement', () => {
-    let categoryPreferencesRepository: Repository<NotificationCategoryPreference>;
-
-    beforeEach(() => {
-      categoryPreferencesRepository = module.get<
-        Repository<NotificationCategoryPreference>
-      >(getRepositoryToken(NotificationCategoryPreference));
-    });
-
-    describe('shouldQueueNotification', () => {
-      it('should return true when user has no category preference (default opt-in)', async () => {
+    describe('getEnabledChannels', () => {
+      it('enables in-app and email by default for users without preferences', async () => {
         jest
           .spyOn(userRepository, 'findOne')
           .mockResolvedValue(mockUser as any);
         jest
-          .spyOn(categoryPreferencesRepository, 'findOne')
-          .mockResolvedValue(null);
+          .spyOn(categoryPreferencesRepository, 'find')
+          .mockResolvedValue([]);
 
-        const result = await service['shouldQueueNotification'](
+        const result = await service['getEnabledChannels'](
           'GABC123',
           NotificationType.EventCreated,
         );
 
-        expect(result).toBe(true);
+        expect(result).toEqual({ inApp: true, email: true });
       });
 
-      it('should return true when category is enabled', async () => {
+      it('enables every channel when category is enabled', async () => {
         jest
           .spyOn(userRepository, 'findOne')
           .mockResolvedValue(mockUser as any);
-        jest.spyOn(categoryPreferencesRepository, 'findOne').mockResolvedValue({
+        jest.spyOn(categoryPreferencesRepository, 'find').mockResolvedValue([{
           id: 'pref-1',
           userId: 'user-1',
           category: 'event_created' as any,
           in_app: true,
           email: true,
           push: false,
-        } as any);
+        }] as any);
 
-        const result = await service['shouldQueueNotification'](
+        const result = await service['getEnabledChannels'](
           'GABC123',
           NotificationType.EventCreated,
         );
 
-        expect(result).toBe(true);
+        expect(result).toEqual({ inApp: true, email: true });
       });
 
-      it('should return false when category is disabled (in_app: false)', async () => {
+      it('disables the channels turned off in the category preference', async () => {
         jest
           .spyOn(userRepository, 'findOne')
           .mockResolvedValue(mockUser as any);
-        jest.spyOn(categoryPreferencesRepository, 'findOne').mockResolvedValue({
+        jest.spyOn(categoryPreferencesRepository, 'find').mockResolvedValue([{
           id: 'pref-1',
           userId: 'user-1',
           category: 'event_created' as any,
           in_app: false,
-          email: true,
+          email: false,
           push: false,
-        } as any);
+        }] as any);
 
-        const result = await service['shouldQueueNotification'](
+        const result = await service['getEnabledChannels'](
           'GABC123',
           NotificationType.EventCreated,
         );
 
-        expect(result).toBe(false);
+        expect(result).toEqual({ inApp: false, email: false });
       });
 
-      it('should return true when user is not found (safe fallback)', async () => {
+      it('enables every channel when user is not found (safe fallback)', async () => {
         jest.spyOn(userRepository, 'findOne').mockResolvedValue(null);
 
-        const result = await service['shouldQueueNotification'](
+        const result = await service['getEnabledChannels'](
           'GABC123',
           NotificationType.EventCreated,
         );
 
-        expect(result).toBe(true);
+        expect(result).toEqual({ inApp: true, email: true });
       });
 
-      it('should return true for notification types without category mapping', async () => {
+      it('enables every channel for notification types without category mapping', async () => {
         jest
           .spyOn(userRepository, 'findOne')
           .mockResolvedValue(mockUser as any);
 
-        const result = await service['shouldQueueNotification'](
+        const result = await service['getEnabledChannels'](
           'GABC123',
           'UnknownType' as any,
         );
 
-        expect(result).toBe(true);
+        expect(result).toEqual({ inApp: true, email: true });
       });
 
-      it('should return true on error (safe fallback)', async () => {
+      it('enables every channel on error (safe fallback)', async () => {
         jest
           .spyOn(userRepository, 'findOne')
           .mockRejectedValue(new Error('Database error'));
 
-        const result = await service['shouldQueueNotification'](
+        const result = await service['getEnabledChannels'](
           'GABC123',
           NotificationType.EventCreated,
         );
 
-        expect(result).toBe(true);
+        expect(result).toEqual({ inApp: true, email: true });
       });
     });
 
@@ -603,29 +611,29 @@ describe('NotificationGeneratorService', () => {
           .spyOn(userRepository, 'findOne')
           .mockResolvedValue(mockUser as any);
         jest
-          .spyOn(categoryPreferencesRepository, 'findOne')
+          .spyOn(categoryPreferencesRepository, 'find')
           .mockImplementation((query: any) => {
             if (query.where.category === 'event_created') {
-              return Promise.resolve({
+              return Promise.resolve([{
                 id: 'pref-1',
                 userId: 'user-1',
                 category: 'event_created',
                 in_app: false,
-                email: true,
+                email: false,
                 push: false,
-              } as any);
+              }] as any);
             }
             if (query.where.category === 'match_added') {
-              return Promise.resolve({
+              return Promise.resolve([{
                 id: 'pref-2',
                 userId: 'user-1',
                 category: 'match_added',
                 in_app: true,
                 email: true,
                 push: false,
-              } as any);
+              }] as any);
             }
-            return Promise.resolve(null);
+            return Promise.resolve([]);
           });
 
         const result =
@@ -654,14 +662,14 @@ describe('NotificationGeneratorService', () => {
         jest
           .spyOn(userRepository, 'findOne')
           .mockResolvedValue(mockUser as any);
-        jest.spyOn(categoryPreferencesRepository, 'findOne').mockResolvedValue({
+        jest.spyOn(categoryPreferencesRepository, 'find').mockResolvedValue([{
           id: 'pref-1',
           userId: 'user-1',
           category: 'event_created' as any,
           in_app: true,
           email: true,
           push: false,
-        } as any);
+        }] as any);
 
         const result =
           await service['filterNotificationsByPreferences'](notifications);
@@ -682,14 +690,14 @@ describe('NotificationGeneratorService', () => {
         jest
           .spyOn(userRepository, 'findOne')
           .mockResolvedValue(mockUser as any);
-        jest.spyOn(categoryPreferencesRepository, 'findOne').mockResolvedValue({
+        jest.spyOn(categoryPreferencesRepository, 'find').mockResolvedValue([{
           id: 'pref-1',
           userId: 'user-1',
           category: 'event_created' as any,
           in_app: false,
-          email: true,
+          email: false,
           push: false,
-        } as any);
+        }] as any);
 
         const result =
           await service['filterNotificationsByPreferences'](notifications);
@@ -703,14 +711,14 @@ describe('NotificationGeneratorService', () => {
         jest
           .spyOn(userRepository, 'findOne')
           .mockResolvedValue(mockUser as any);
-        jest.spyOn(categoryPreferencesRepository, 'findOne').mockResolvedValue({
+        jest.spyOn(categoryPreferencesRepository, 'find').mockResolvedValue([{
           id: 'pref-1',
           userId: 'user-1',
           category: 'event_created' as any,
           in_app: false,
-          email: true,
+          email: false,
           push: false,
-        } as any);
+        }] as any);
 
         await service['queueNotification']({
           userAddress: 'GABC123',
@@ -731,14 +739,14 @@ describe('NotificationGeneratorService', () => {
         jest
           .spyOn(userRepository, 'findOne')
           .mockResolvedValue(mockUser as any);
-        jest.spyOn(categoryPreferencesRepository, 'findOne').mockResolvedValue({
+        jest.spyOn(categoryPreferencesRepository, 'find').mockResolvedValue([{
           id: 'pref-1',
           userId: 'user-1',
           category: 'event_created' as any,
           in_app: true,
           email: true,
           push: false,
-        } as any);
+        }] as any);
 
         await service['queueNotification']({
           userAddress: 'GABC123',
@@ -783,17 +791,17 @@ describe('NotificationGeneratorService', () => {
           .spyOn(userRepository, 'findOne')
           .mockResolvedValue(mockUser as any);
         jest
-          .spyOn(categoryPreferencesRepository, 'findOne')
+          .spyOn(categoryPreferencesRepository, 'find')
           .mockImplementation((query: any) => {
             const category = query.where.category;
-            return Promise.resolve({
+            return Promise.resolve([{
               id: 'pref-1',
               userId: 'user-1',
               category,
               in_app: category !== 'event_created', // Disable only EventCreated
-              email: true,
+              email: category !== 'event_created',
               push: false,
-            } as any);
+            }] as any);
           });
 
         const createSpy = jest
@@ -821,14 +829,14 @@ describe('NotificationGeneratorService', () => {
         jest
           .spyOn(userRepository, 'findOne')
           .mockResolvedValue(mockUser as any);
-        jest.spyOn(categoryPreferencesRepository, 'findOne').mockResolvedValue({
+        jest.spyOn(categoryPreferencesRepository, 'find').mockResolvedValue([{
           id: 'pref-1',
           userId: 'user-1',
           category: 'event_created' as any,
           in_app: false,
-          email: true,
+          email: false,
           push: false,
-        } as any);
+        }] as any);
 
         jest.spyOn(notificationsRepository, 'create').mockReturnValue({} as any);
         jest.spyOn(notificationsRepository, 'save').mockResolvedValue({} as any);
@@ -856,14 +864,14 @@ describe('NotificationGeneratorService', () => {
         jest
           .spyOn(userRepository, 'findOne')
           .mockResolvedValue(userWithPrefs as any);
-        jest.spyOn(categoryPreferencesRepository, 'findOne').mockResolvedValue({
+        jest.spyOn(categoryPreferencesRepository, 'find').mockResolvedValue([{
           id: 'pref-1',
           userId: 'user-1',
           category: 'event_created' as any,
           in_app: false,
-          email: true,
+          email: false,
           push: false,
-        } as any);
+        }] as any);
 
         jest.spyOn(notificationsRepository, 'create').mockReturnValue({} as any);
         jest.spyOn(notificationsRepository, 'save').mockResolvedValue({} as any);
@@ -894,14 +902,14 @@ describe('NotificationGeneratorService', () => {
           stellar_address: 'GABC123',
         } as any);
 
-        jest.spyOn(categoryPreferencesRepository, 'findOne').mockResolvedValue({
+        jest.spyOn(categoryPreferencesRepository, 'find').mockResolvedValue([{
           id: 'pref-1',
           userId: 'user-1',
           category: 'match_added' as any,
           in_app: false,
-          email: true,
+          email: false,
           push: false,
-        } as any);
+        }] as any);
 
         jest.spyOn(notificationsRepository, 'create').mockReturnValue({} as any);
         jest.spyOn(notificationsRepository, 'save').mockResolvedValue({} as any);
@@ -912,6 +920,77 @@ describe('NotificationGeneratorService', () => {
         // No notifications should be created since category is disabled for both users
         expect(notificationsRepository.create).not.toHaveBeenCalled();
       });
+    });
+  });
+
+  describe('Per-channel preferences', () => {
+    const data = { event_id: 1, creator: 'GABC123', title: 'Test Event' };
+
+    const withChannels = (channels: Partial<Record<string, boolean>>) =>
+      jest.spyOn(channelPreferencesRepository, 'find').mockResolvedValue(
+        Object.entries(channels).map(([channel, enabled]) => ({
+          userId: 'user-1',
+          type: NotificationType.EventCreated,
+          channel,
+          enabled,
+        })) as any,
+      );
+
+    const dispatch = async () => {
+      await service.handleEventCreated(data);
+      await service.flushQueue();
+    };
+
+    it('delivers in-app by default for a new user', async () => {
+      await dispatch();
+
+      expect(notificationsRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({ in_app: true }),
+      );
+    });
+
+    it('suppresses in-app but keeps the notification for email', async () => {
+      withChannels({ [NotificationChannel.IN_APP]: false });
+
+      await dispatch();
+
+      expect(notificationsRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({ in_app: false }),
+      );
+    });
+
+    it('still delivers in-app when only email is disabled', async () => {
+      withChannels({ [NotificationChannel.EMAIL]: false });
+
+      await dispatch();
+
+      expect(notificationsRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({ in_app: true }),
+      );
+    });
+
+    it('dispatches nothing when in-app and email are both disabled', async () => {
+      withChannels({
+        [NotificationChannel.IN_APP]: false,
+        [NotificationChannel.EMAIL]: false,
+      });
+
+      await dispatch();
+
+      expect(notificationsRepository.create).not.toHaveBeenCalled();
+    });
+
+    it('lets a channel preference override the category preference', async () => {
+      jest.spyOn(categoryPreferencesRepository, 'find').mockResolvedValue([
+        { category: 'event_created', in_app: false, email: false, push: false },
+      ] as any);
+      withChannels({ [NotificationChannel.IN_APP]: true });
+
+      await dispatch();
+
+      expect(notificationsRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({ in_app: true }),
+      );
     });
   });
 });

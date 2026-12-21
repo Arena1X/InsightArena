@@ -8,6 +8,9 @@ import { User } from '../users/entities/user.entity';
 import { Notification } from './entities/notification.entity';
 import { NotificationDigestState } from './entities/notification-digest-state.entity';
 import { NotificationCategoryPreference } from './entities/notification-category-preference.entity';
+import { NotificationChannelPreference } from './entities/notification-channel-preference.entity';
+import { NotificationChannel } from './entities/notification-preference.entity';
+import { isChannelEnabled } from './channel-preferences';
 import { EmailService } from './email.service';
 import {
   renderEmailTemplate,
@@ -104,6 +107,8 @@ export class DigestService {
     private readonly digestStateRepo: Repository<NotificationDigestState>,
     @InjectRepository(NotificationCategoryPreference)
     private readonly categoryPreferencesRepo: Repository<NotificationCategoryPreference>,
+    @InjectRepository(NotificationChannelPreference)
+    private readonly channelPreferencesRepo: Repository<NotificationChannelPreference>,
     private readonly emailService: EmailService,
     private readonly config: ConfigService,
   ) {}
@@ -237,7 +242,7 @@ export class DigestService {
       take: 20,
     });
 
-    const notifications = await this.filterByCategoryEmailPreference(
+    const notifications = await this.filterByEmailPreference(
       pref.userId,
       allNotifications,
     );
@@ -278,25 +283,26 @@ export class DigestService {
   }
 
   /**
-   * Drops notifications whose category has email delivery turned off via
-   * per-category preferences. Categories with no stored preference default
-   * to enabled (matches NotificationsService.isCategoryEnabled).
+   * Drops notifications whose type has email delivery turned off via the
+   * per-channel or per-category preferences. Types with no stored preference
+   * default to enabled (see isChannelEnabled).
    */
-  private async filterByCategoryEmailPreference(
+  private async filterByEmailPreference(
     userId: string,
     notifications: Notification[],
   ): Promise<Notification[]> {
-    const categoryPrefs = await this.categoryPreferencesRepo.find({
-      where: { userId },
-    });
-    const emailDisabledCategories = new Set(
-      categoryPrefs.filter((p) => !p.email).map((p) => p.category as string),
-    );
+    const [channelPrefs, categoryPrefs] = await Promise.all([
+      this.channelPreferencesRepo.find({ where: { userId } }),
+      this.categoryPreferencesRepo.find({ where: { userId } }),
+    ]);
 
-    if (emailDisabledCategories.size === 0) return notifications;
-
-    return notifications.filter(
-      (notification) => !emailDisabledCategories.has(notification.type),
+    return notifications.filter((notification) =>
+      isChannelEnabled(
+        notification.type,
+        NotificationChannel.EMAIL,
+        channelPrefs,
+        categoryPrefs,
+      ),
     );
   }
 

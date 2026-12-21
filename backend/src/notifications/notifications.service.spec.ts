@@ -1,3 +1,4 @@
+import { In } from 'typeorm';
 import { Test, TestingModule } from '@nestjs/testing';
 import { NotFoundException } from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
@@ -12,6 +13,7 @@ import {
   NotificationCategoryPreference,
   NotificationCategory,
 } from './entities/notification-category-preference.entity';
+import { NotificationChannelPreference } from './entities/notification-channel-preference.entity';
 import { NotificationBroadcasterService } from '../websocket/notification-broadcaster.service';
 
 // ---------------------------------------------------------------------------
@@ -76,6 +78,12 @@ const mockCategoryPreferencesRepo = {
   save: jest.fn(),
 };
 
+const mockChannelPreferencesRepo = {
+  find: jest.fn(),
+  upsert: jest.fn(),
+  delete: jest.fn(),
+};
+
 const mockNotificationBroadcaster = {
   broadcastNewNotification: jest.fn(),
   broadcastNotificationRead: jest.fn(),
@@ -105,6 +113,10 @@ describe('NotificationsService', () => {
           useValue: mockCategoryPreferencesRepo,
         },
         {
+          provide: getRepositoryToken(NotificationChannelPreference),
+          useValue: mockChannelPreferencesRepo,
+        },
+        {
           provide: NotificationBroadcasterService,
           useValue: mockNotificationBroadcaster,
         },
@@ -113,6 +125,8 @@ describe('NotificationsService', () => {
 
     service = module.get<NotificationsService>(NotificationsService);
     jest.clearAllMocks();
+    mockCategoryPreferencesRepo.find.mockResolvedValue([]);
+    mockChannelPreferencesRepo.find.mockResolvedValue([]);
   });
 
   it('should be defined', () => {
@@ -651,18 +665,18 @@ describe('NotificationsService', () => {
       const result = await service.markAllAsRead('GBRPYHIL');
 
       expect(mockNotificationRepo.update).toHaveBeenCalledWith(
-        { user_address: 'GBRPYHIL', read: false },
+        { user_address: 'GBRPYHIL', read: false, in_app: true },
         { read: true },
       );
-      expect(result).toEqual({ unreadCount: 0 });
+      expect(result).toEqual({ updated: 3, unreadCount: 0 });
     });
 
-    it('is idempotent — second call still returns zero', async () => {
+    it('is idempotent — second call updates nothing', async () => {
       mockNotificationRepo.update.mockResolvedValue({ affected: 0 });
       mockNotificationRepo.count.mockResolvedValue(0);
 
       const result = await service.markAllAsRead('GBRPYHIL');
-      expect(result).toEqual({ unreadCount: 0 });
+      expect(result).toEqual({ updated: 0, unreadCount: 0 });
     });
   });
 
@@ -697,10 +711,15 @@ describe('NotificationsService', () => {
       const result = await service.markMultipleAsRead('GBRPYHIL', [1, 2, 3]);
 
       expect(mockNotificationRepo.update).toHaveBeenCalledWith(
-        { user_address: 'GBRPYHIL', id: expect.any(Object) },
+        {
+          user_address: 'GBRPYHIL',
+          id: In([1, 2, 3]),
+          read: false,
+          in_app: true,
+        },
         { read: true },
       );
-      expect(result).toEqual({ unreadCount: 3 });
+      expect(result).toEqual({ updated: 2, unreadCount: 3 });
     });
 
     it('handles empty array gracefully (no-op)', async () => {
@@ -709,7 +728,7 @@ describe('NotificationsService', () => {
       const result = await service.markMultipleAsRead('GBRPYHIL', []);
 
       expect(mockNotificationRepo.update).not.toHaveBeenCalled();
-      expect(result).toEqual({ unreadCount: 5 });
+      expect(result).toEqual({ updated: 0, unreadCount: 5 });
     });
 
     it('is idempotent — marking already-read notifications changes nothing', async () => {
@@ -717,7 +736,7 @@ describe('NotificationsService', () => {
       mockNotificationRepo.count.mockResolvedValue(2);
 
       const result = await service.markMultipleAsRead('GBRPYHIL', [1, 2]);
-      expect(result).toEqual({ unreadCount: 2 });
+      expect(result).toEqual({ updated: 0, unreadCount: 2 });
     });
 
     it('scopes to the authenticated user only', async () => {
@@ -725,15 +744,18 @@ describe('NotificationsService', () => {
       mockNotificationRepo.count.mockResolvedValue(0);
 
       // Even if IDs exist for another user, they won't match
-      await service.markMultipleAsRead('GBRPYHIL', [99, 100]);
+      const result = await service.markMultipleAsRead('GBRPYHIL', [99, 100]);
 
       expect(mockNotificationRepo.update).toHaveBeenCalledWith(
         {
           user_address: 'GBRPYHIL',
-          id: expect.any(Object),
+          id: In([99, 100]),
+          read: false,
+          in_app: true,
         },
         { read: true },
       );
+      expect(result.updated).toBe(0);
     });
   });
 
@@ -805,6 +827,99 @@ describe('NotificationsService', () => {
   // -------------------------------------------------------------------------
   // Category preferences
   // -------------------------------------------------------------------------
+
+  describe('per-channel preferences', () => {
+    const channelPref = (channel: NotificationChannel, enabled: boolean) => ({
+      userId: 'user-1',
+      type: NotificationType.EventCreated,
+      channel,
+      enabled,
+    });
+
+    it('reports the documented defaults for new users', async () => {
+      const result = await service.getChannelPreferences('user-1');
+
+      expect(result).toHaveLength(
+        Object.values(NotificationType).length *
+          Object.values(NotificationChannel).length,
+      );
+      for (const { channel, enabled } of result) {
+        expect(enabled).toBe(channel !== NotificationChannel.PUSH);
+      }
+    });
+
+    it('upserts on (user, type, channel)', async () => {
+      const dto = {
+        type: NotificationType.EventCreated,
+        channel: NotificationChannel.EMAIL,
+        enabled: false,
+      };
+
+      await expect(
+        service.setChannelPreference('user-1', dto),
+      ).resolves.toEqual(dto);
+      expect(mockChannelPreferencesRepo.upsert).toHaveBeenCalledWith(
+        { userId: 'user-1', ...dto },
+        ['userId', 'type', 'channel'],
+      );
+    });
+
+    it.each([
+      [false, 0],
+      [true, 1],
+    ])(
+      'create() honours the in-app preference (enabled=%s)',
+      async (enabled, broadcasts) => {
+        const saved = makeNotification();
+        mockNotificationRepo.create.mockReturnValue(saved);
+        mockNotificationRepo.save.mockResolvedValue(saved);
+        mockPreferencesRepo.findOne.mockResolvedValue(makePreference());
+        mockChannelPreferencesRepo.find.mockResolvedValue([
+          channelPref(NotificationChannel.IN_APP, enabled),
+        ]);
+
+        await service.create(
+          'GBRPYHIL',
+          NotificationType.EventCreated,
+          'T',
+          'M',
+          undefined,
+          'user-1',
+        );
+
+        expect(mockNotificationRepo.create).toHaveBeenCalledWith(
+          expect.objectContaining({ in_app: enabled }),
+        );
+        expect(
+          mockNotificationBroadcaster.broadcastNewNotification,
+        ).toHaveBeenCalledTimes(broadcasts);
+      },
+    );
+
+    it('a category update replaces the channel preferences it covers', async () => {
+      mockCategoryPreferencesRepo.findOne.mockResolvedValue({
+        userId: 'user-1',
+        category: NotificationCategory.EventCreated,
+        in_app: true,
+        email: true,
+        push: false,
+      });
+      mockCategoryPreferencesRepo.save.mockImplementation((opts) =>
+        Promise.resolve(opts),
+      );
+
+      await service.upsertCategoryPreference('user-1', {
+        category: NotificationCategory.EventCreated,
+        email: false,
+      });
+
+      expect(mockChannelPreferencesRepo.delete).toHaveBeenCalledWith({
+        userId: 'user-1',
+        type: NotificationType.EventCreated,
+        channel: In([NotificationChannel.EMAIL]),
+      });
+    });
+  });
 
   describe('getCategoryPreferences', () => {
     it('returns existing preferences and creates missing defaults', async () => {

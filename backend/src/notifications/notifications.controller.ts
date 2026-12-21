@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Controller,
   Get,
   Put,
@@ -10,6 +11,7 @@ import {
   HttpCode,
   HttpStatus,
   UseGuards,
+  ValidationPipe,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -32,6 +34,8 @@ import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { UpdateCategoryPreferenceDto } from './dto/update-category-preference.dto';
 import { CategoryPreferenceResponseDto } from './dto/category-preference-response.dto';
 import { BulkUpdateDto } from './dto/bulk-update.dto';
+import { ChannelPreferenceDto } from './dto/channel-preference.dto';
+import { MarkNotificationsReadDto } from './dto/mark-notifications-read.dto';
 
 // ---------------------------------------------------------------------------
 // Inline DTOs (kept small — project uses inline classes elsewhere too)
@@ -65,6 +69,50 @@ class UpdatePreferenceDto {
 @Controller('notifications')
 export class NotificationsController {
   constructor(private readonly notificationsService: NotificationsService) {}
+
+  // -------------------------------------------------------------------------
+  // Per-type, per-channel preferences
+  // NOTE: declared before GET :address, which would otherwise match this path.
+  // -------------------------------------------------------------------------
+
+  @Get('channel-preferences')
+  @UseGuards(JwtAuthGuard)
+  @ApiOperation({
+    summary:
+      'Get the effective per-type, per-channel preferences for the authenticated user',
+    description: 'Defaults: IN_APP=true, EMAIL=true, PUSH=false.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'One entry per notification type and channel',
+    type: [ChannelPreferenceDto],
+  })
+  async getChannelPreferences(
+    @CurrentUser() user: User,
+  ): Promise<ChannelPreferenceDto[]> {
+    return this.notificationsService.getChannelPreferences(user.id);
+  }
+
+  @Put('channel-preferences')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Turn one channel on or off for one notification type',
+    description: 'Takes precedence over the category preference for that type.',
+  })
+  @ApiBody({ type: ChannelPreferenceDto })
+  @ApiResponse({
+    status: 200,
+    description: 'Updated preference',
+    type: ChannelPreferenceDto,
+  })
+  async setChannelPreference(
+    @CurrentUser() user: User,
+    @Body(new ValidationPipe({ transform: true, whitelist: true }))
+    dto: ChannelPreferenceDto,
+  ): Promise<ChannelPreferenceDto> {
+    return this.notificationsService.setChannelPreference(user.id, dto);
+  }
 
   // -------------------------------------------------------------------------
   // Notification list
@@ -227,15 +275,19 @@ export class NotificationsController {
   })
   @ApiResponse({
     status: 200,
-    description: 'Updated unread count (always zero after this call)',
+    description:
+      'Number of notifications updated and the unread count (always zero after this call)',
     schema: {
       type: 'object',
-      properties: { unreadCount: { type: 'number', example: 0 } },
+      properties: {
+        updated: { type: 'number', example: 4 },
+        unreadCount: { type: 'number', example: 0 },
+      },
     },
   })
   async markAllAsRead(
     @CurrentUser() user: User,
-  ): Promise<{ unreadCount: number }> {
+  ): Promise<{ updated: number; unreadCount: number }> {
     return this.notificationsService.markAllAsRead(user.stellar_address);
   }
 
@@ -264,24 +316,47 @@ export class NotificationsController {
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Mark a list of notifications as read',
+    summary: 'Mark a list of notifications, or all of them, as read',
     description:
-      'Idempotent — notifications already read are unaffected. ' +
-      'Scoped to the authenticated user only.',
+      'Send either notificationIds or all=true. ' +
+      'Idempotent — notifications already read are unaffected and not counted. ' +
+      'IDs not owned by the authenticated user are ignored.',
   })
-  @ApiBody({ type: BulkUpdateDto })
+  @ApiBody({ type: MarkNotificationsReadDto })
   @ApiResponse({
     status: 200,
-    description: 'Updated unread count after the bulk operation',
+    description:
+      'Number of notifications updated and the unread count after the bulk operation',
     schema: {
       type: 'object',
-      properties: { unreadCount: { type: 'number', example: 3 } },
+      properties: {
+        updated: { type: 'number', example: 2 },
+        unreadCount: { type: 'number', example: 3 },
+      },
     },
+  })
+  @ApiResponse({
+    status: 400,
+    description: 'Neither or both of notificationIds and all=true were sent',
   })
   async markMultipleAsRead(
     @CurrentUser() user: User,
-    @Body() dto: BulkUpdateDto,
-  ): Promise<{ unreadCount: number }> {
+    @Body(new ValidationPipe({ transform: true, whitelist: true }))
+    dto: MarkNotificationsReadDto,
+  ): Promise<{ updated: number; unreadCount: number }> {
+    if (dto.all) {
+      if (dto.notificationIds) {
+        throw new BadRequestException(
+          'Send either notificationIds or all=true, not both',
+        );
+      }
+      return this.notificationsService.markAllAsRead(user.stellar_address);
+    }
+    if (!dto.notificationIds) {
+      throw new BadRequestException(
+        'Either notificationIds or all=true is required',
+      );
+    }
     return this.notificationsService.markMultipleAsRead(
       user.stellar_address,
       dto.notificationIds,

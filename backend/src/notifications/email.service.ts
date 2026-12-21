@@ -13,6 +13,9 @@ import {
   NotificationCategoryPreference,
   NotificationCategory,
 } from './entities/notification-category-preference.entity';
+import { NotificationChannelPreference } from './entities/notification-channel-preference.entity';
+import { NotificationChannel } from './entities/notification-preference.entity';
+import { isChannelEnabled } from './channel-preferences';
 import {
   EmailTemplateContext,
   EmailTemplateType,
@@ -166,6 +169,8 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
     private readonly preferencesRepository: Repository<UserPreferences>,
     @InjectRepository(NotificationCategoryPreference)
     private readonly categoryPreferencesRepository: Repository<NotificationCategoryPreference>,
+    @InjectRepository(NotificationChannelPreference)
+    private readonly channelPreferencesRepository: Repository<NotificationChannelPreference>,
   ) {}
 
   onModuleInit(): void {
@@ -278,13 +283,25 @@ export class EmailService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    // Check per-category preference for email channel
+    // Check per-channel and per-category preferences for the email channel
     const category = this.mapTemplateToCategory(template);
     if (category) {
-      const catPref = await this.categoryPreferencesRepository.findOne({
-        where: { userId: user.id, category },
-      });
-      if (catPref && !catPref.email) return false;
+      const [channelPrefs, categoryPrefs] = await Promise.all([
+        this.channelPreferencesRepository.find({ where: { userId: user.id } }),
+        this.categoryPreferencesRepository.find({
+          where: { userId: user.id },
+        }),
+      ]);
+      if (
+        !isChannelEnabled(
+          category,
+          NotificationChannel.EMAIL,
+          channelPrefs,
+          categoryPrefs,
+        )
+      ) {
+        return false;
+      }
     }
 
     return true;
