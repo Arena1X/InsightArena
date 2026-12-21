@@ -37,6 +37,19 @@ The API implements four distinct rate limit tiers, each with configurable limits
 - **Config**: `RATE_LIMIT_WRITE_LIMIT`, `RATE_LIMIT_WRITE_TTL_MS`
 - **Rationale**: Write operations consume more resources; lower limit prevents abuse
 
+## API Key Limits
+
+Requests authenticated with `X-API-Key` are counted per key, over the default tier's window. A key may carry an optional `rate_limit` override, and its effective limit is `max(override, default tier)`: an override can raise the ceiling but never lower it. Rotating a key keeps its override.
+
+Only admins can grant an override. Send `null` to remove it:
+
+```
+PATCH /api/v1/auth/api-keys/:id/rate-limit
+{ "rate_limit": 1000 }
+```
+
+Every API key response includes `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the window resets) for the key's effective limit.
+
 ## Checking Your Rate Limit Status
 
 ### API Endpoint
@@ -183,6 +196,7 @@ Rate limiting is implemented using:
 The `RateLimitService` in `src/auth/rate-limit.service.ts` provides:
 - `getStatus(identifier: string)` - Get rate limit status across all tiers
 - `getTierStatus(identifier: string, tier: string)` - Get status for a specific tier
+- `consumeForApiKey(apiKey)` - Count a request against an API key's effective limit
 
 ## Troubleshooting
 

@@ -13,12 +13,11 @@ import { Market } from '../../markets/entities/market.entity';
 
 @Entity('predictions')
 @Unique('UQ_prediction_user_market', ['user', 'market'])
-@Unique('UQ_prediction_client_idempotency_key', ['clientIdempotencyKey'])
 @Index(['user'])
 @Index(['market'])
 @Index(['submitted_at'])
 @Index(['payout_claimed', 'submitted_at'])
-@Index(['clientIdempotencyKey'])
+@Index('IDX_prediction_client_idempotency_key', ['clientIdempotencyKey'])
 @Index(['device_fingerprint', 'submitted_at'])
 export class Prediction {
   @PrimaryGeneratedColumn('uuid')
@@ -50,6 +49,7 @@ export class Prediction {
   @Column({ type: 'text', nullable: true })
   note: string | null;
 
+  /** Client-supplied key, scoped to (user, market) — not globally unique. */
   @Column({ type: 'uuid' })
   clientIdempotencyKey: string;
 

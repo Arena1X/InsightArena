@@ -14,7 +14,8 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
-import { DataSource, Repository } from 'typeorm';
+import { createHash } from 'crypto';
+import { DataSource, Repository, SelectQueryBuilder } from 'typeorm';
 import { CACHE_WARMING_KEYS } from '../cache/cache-warming.keys';
 
 import { SorobanService } from '../soroban/soroban.service';
@@ -28,6 +29,7 @@ import { ProposeResolutionDto } from './dto/propose-resolution.dto';
 import { ResolveChallengeDto } from './dto/resolve-challenge.dto';
 import { UpdateMarketDto } from './dto/update-market.dto';
 import {
+  CursorPaginatedMarketsResponse,
   ListMarketsDto,
   MarketStatus,
   PaginatedMarketsResponse,
@@ -46,6 +48,7 @@ import {
   canTransition,
   describeIllegalTransition,
 } from './market-settlement-state.util';
+import { decodeMarketCursor, encodeMarketCursor } from './market-cursor.util';
 import { UserBookmark } from './entities/user-bookmark.entity';
 import { MarketPriceSnapshot } from './entities/market-price-snapshot.entity';
 import { Prediction } from '../predictions/entities/prediction.entity';
@@ -836,6 +839,69 @@ export class MarketsService {
     const limit = Math.min(dto.limit ?? 20, 100);
     const skip = (page - 1) * limit;
 
+    const qb = this.buildFilteredMarketsQuery(dto);
+
+    qb.orderBy('market.is_featured', 'DESC')
+      .addOrderBy('market.featured_at', 'DESC')
+      .addOrderBy('market.created_at', 'DESC')
+      .skip(skip)
+      .take(limit);
+
+    const [data, total] = await qb.getManyAndCount();
+    const totalPages = Math.ceil(total / limit) || 0;
+
+    return { data, total, page, limit, totalPages };
+  }
+
+  /**
+   * List markets newest-first with keyset pagination.
+   *
+   * Orders by (created_at, id) only: both are immutable, so a row can never
+   * move across a page boundary while a client is paging. Featured-first
+   * ordering stays exclusive to offset mode because featuring a market
+   * mid-pagination would otherwise duplicate or skip it.
+   */
+  async findAllByCursor(
+    dto: ListMarketsDto,
+  ): Promise<CursorPaginatedMarketsResponse> {
+    const limit = Math.min(Number(dto.limit ?? 20), 100);
+
+    const qb = this.buildFilteredMarketsQuery(dto).addSelect(
+      'CAST(market.created_at AS text)',
+      'cursor_created_at',
+    );
+
+    if (dto.cursor !== undefined) {
+      const position = decodeMarketCursor(dto.cursor);
+      qb.andWhere(
+        '(market.created_at, market.id) < (CAST(:cursorCreatedAt AS timestamp), CAST(:cursorId AS uuid))',
+        { cursorCreatedAt: position.createdAt, cursorId: position.id },
+      );
+    }
+
+    // One extra row tells us whether another page exists without a COUNT.
+    const { entities, raw } = await qb
+      .orderBy('market.created_at', 'DESC')
+      .addOrderBy('market.id', 'DESC')
+      .limit(limit + 1)
+      .getRawAndEntities<{ cursor_created_at: string }>();
+
+    const hasMore = entities.length > limit;
+    const data = entities.slice(0, limit);
+    const nextCursor = hasMore
+      ? encodeMarketCursor({
+          createdAt: raw[limit - 1].cursor_created_at,
+          id: data[limit - 1].id,
+        })
+      : null;
+
+    return { data, limit, nextCursor, hasMore };
+  }
+
+  /** Base listing query with the filters shared by both pagination modes. */
+  private buildFilteredMarketsQuery(
+    dto: ListMarketsDto,
+  ): SelectQueryBuilder<Market> {
     const qb = this.marketsRepository
       .createQueryBuilder('market')
       .leftJoinAndSelect('market.creator', 'creator');
@@ -872,16 +938,7 @@ export class MarketsService {
       });
     }
 
-    qb.orderBy('market.is_featured', 'DESC')
-      .addOrderBy('market.featured_at', 'DESC')
-      .addOrderBy('market.created_at', 'DESC')
-      .skip(skip)
-      .take(limit);
-
-    const [data, total] = await qb.getManyAndCount();
-    const totalPages = Math.ceil(total / limit) || 0;
-
-    return { data, total, page, limit, totalPages };
+    return qb;
   }
 
   async findAll(): Promise<Market[]> {
@@ -904,6 +961,26 @@ export class MarketsService {
     }
 
     return market;
+  }
+
+  /**
+   * Strong ETag for a market detail response, derived from the market's
+   * updated_at and version. The creator's updated_at is included because the
+   * creator profile is embedded in the same response.
+   */
+  computeMarketEtag(market: Market): string {
+    const hash = createHash('sha256')
+      .update(
+        JSON.stringify([
+          market.id,
+          market.version,
+          market.updated_at,
+          market.creator?.id,
+          market.creator?.updated_at,
+        ]),
+      )
+      .digest('hex');
+    return `"${hash}"`;
   }
 
   /**

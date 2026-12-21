@@ -1,7 +1,10 @@
 import { NotFoundException } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { ApiKeyService } from '../auth/api-key.service';
+import { RateLimitService } from '../auth/rate-limit.service';
+import { CacheService } from '../cache/cache.service';
 import { Market, MarketSettlementState } from './entities/market.entity';
+import { MarketPaginationMode } from './dto/list-markets.dto';
 import { PublicMarketsController } from './public-markets.controller';
 import { MarketsService } from './markets.service';
 
@@ -46,6 +49,7 @@ describe('PublicMarketsController', () => {
 
   const marketsService = {
     findAllFiltered: jest.fn(),
+    findAllByCursor: jest.fn(),
     findByIdOrOnChainId: jest.fn(),
   };
 
@@ -56,6 +60,17 @@ describe('PublicMarketsController', () => {
       providers: [
         { provide: MarketsService, useValue: marketsService },
         { provide: ApiKeyService, useValue: {} },
+        { provide: RateLimitService, useValue: {} },
+        {
+          provide: CacheService,
+          useValue: {
+            getOrSet: (
+              _namespace: string,
+              _key: string,
+              loader: () => Promise<unknown>,
+            ) => loader(),
+          },
+        },
       ],
     }).compile();
     controller = moduleRef.get(PublicMarketsController);
@@ -85,6 +100,30 @@ describe('PublicMarketsController', () => {
     expect(result.data[0].creator).not.toHaveProperty('email');
     expect(result.data[0].creator).not.toHaveProperty('stellar_address');
     expect(result.data[0].creator).not.toHaveProperty('role');
+  });
+
+  it('forces the public filter and omits sensitive fields in cursor mode', async () => {
+    marketsService.findAllByCursor.mockResolvedValue({
+      data: [market],
+      limit: 1,
+      nextCursor: 'next',
+      hasMore: true,
+    });
+
+    const result = await controller.list({
+      limit: 1,
+      is_public: false,
+      pagination: MarketPaginationMode.Cursor,
+    });
+
+    expect(marketsService.findAllByCursor).toHaveBeenCalledWith({
+      limit: 1,
+      is_public: true,
+      pagination: MarketPaginationMode.Cursor,
+    });
+    expect(result).toMatchObject({ nextCursor: 'next', hasMore: true });
+    expect(result.data[0]).not.toHaveProperty('proposed_outcome');
+    expect(result.data[0].creator).not.toHaveProperty('email');
   });
 
   it('does not expose a non-public market by id', async () => {

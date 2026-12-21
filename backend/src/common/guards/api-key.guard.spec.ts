@@ -4,6 +4,9 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { ThrottlerException, ThrottlerStorage } from '@nestjs/throttler';
+import { ConfigService } from '@nestjs/config';
+import { RateLimitService } from '../../auth/rate-limit.service';
 import { ApiKeyGuard } from './api-key.guard';
 import { ApiKeyService } from '../../auth/api-key.service';
 import { ApiKey } from '../../auth/entities/api-key.entity';
@@ -13,6 +16,8 @@ describe('ApiKeyGuard', () => {
   let guard: ApiKeyGuard;
   let apiKeyService: jest.Mocked<ApiKeyService>;
   let reflector: jest.Mocked<Reflector>;
+  let throttlerStorage: { increment: jest.Mock };
+  let setHeader: jest.Mock;
 
   beforeEach(() => {
     apiKeyService = {
@@ -24,7 +29,23 @@ describe('ApiKeyGuard', () => {
       getAllAndOverride: jest.fn(),
     } as unknown as jest.Mocked<Reflector>;
 
-    guard = new ApiKeyGuard(apiKeyService, reflector);
+    throttlerStorage = {
+      increment: jest.fn().mockResolvedValue({
+        totalHits: 1,
+        timeToExpire: 60,
+        isBlocked: false,
+        timeToBlockExpire: 0,
+      }),
+    };
+    setHeader = jest.fn();
+
+    // Real service with default config, so headers reflect the resolved limit.
+    const rateLimitService = new RateLimitService(
+      throttlerStorage as unknown as ThrottlerStorage,
+      { get: () => undefined } as unknown as ConfigService,
+    );
+
+    guard = new ApiKeyGuard(apiKeyService, reflector, rateLimitService);
   });
 
   const mockExecutionContext = (
@@ -33,6 +54,7 @@ describe('ApiKeyGuard', () => {
     return {
       switchToHttp: () => ({
         getRequest: () => ({ headers }),
+        getResponse: () => ({ setHeader }),
       }),
       getHandler: jest.fn(),
       getClass: jest.fn(),
@@ -106,7 +128,10 @@ describe('ApiKeyGuard', () => {
   it('should populate the request with the user and apiKey', async () => {
     const req = { headers: { 'x-api-key': 'ia_validkey' } } as any;
     const context = {
-      switchToHttp: () => ({ getRequest: () => req }),
+      switchToHttp: () => ({
+        getRequest: () => req,
+        getResponse: () => ({ setHeader }),
+      }),
       getHandler: jest.fn(),
       getClass: jest.fn(),
     } as unknown as ExecutionContext;
@@ -125,5 +150,57 @@ describe('ApiKeyGuard', () => {
 
     expect(req.user).toBe(mockUser);
     expect(req.apiKey).toBe(mockApiKey);
+  });
+
+  describe('rate limiting', () => {
+    const makeKey = (rate_limit: number | null) =>
+      ({
+        id: 'key1',
+        user: { id: 'user1' },
+        scopes: [],
+        rate_limit,
+      }) as unknown as ApiKey;
+
+    it.each([
+      ['a higher override', 1000, '1000', '999'],
+      ['no override', null, '100', '99'],
+    ])(
+      'sets headers for the effective limit with %s',
+      async (_name, rateLimit, limit, remaining) => {
+        apiKeyService.validateKey.mockResolvedValue(makeKey(rateLimit));
+
+        await guard.canActivate(
+          mockExecutionContext({ 'x-api-key': 'ia_validkey' }),
+        );
+
+        expect(setHeader).toHaveBeenCalledWith('X-RateLimit-Limit', limit);
+        expect(setHeader).toHaveBeenCalledWith(
+          'X-RateLimit-Remaining',
+          remaining,
+        );
+        expect(setHeader).toHaveBeenCalledWith('X-RateLimit-Reset', '60');
+        expect(setHeader).not.toHaveBeenCalledWith(
+          'Retry-After',
+          expect.anything(),
+        );
+      },
+    );
+
+    it('throws 429 with Retry-After once the key is over its limit', async () => {
+      apiKeyService.validateKey.mockResolvedValue(makeKey(null));
+      throttlerStorage.increment.mockResolvedValue({
+        totalHits: 101,
+        timeToExpire: 30,
+        isBlocked: true,
+        timeToBlockExpire: 45,
+      });
+
+      await expect(
+        guard.canActivate(mockExecutionContext({ 'x-api-key': 'ia_validkey' })),
+      ).rejects.toBeInstanceOf(ThrottlerException);
+
+      expect(setHeader).toHaveBeenCalledWith('X-RateLimit-Remaining', '0');
+      expect(setHeader).toHaveBeenCalledWith('Retry-After', '45');
+    });
   });
 });

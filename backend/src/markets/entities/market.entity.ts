@@ -13,6 +13,8 @@ import {
   Index,
   ManyToOne,
   PrimaryGeneratedColumn,
+  UpdateDateColumn,
+  VersionColumn,
 } from 'typeorm';
 import { User } from '../../users/entities/user.entity';
 
@@ -167,4 +169,11 @@ export class Market {
 
   @CreateDateColumn()
   created_at: Date;
+
+  @UpdateDateColumn({ type: 'timestamptz' })
+  updated_at: Date;
+
+  /** Incremented by TypeORM on every update; part of the market detail ETag. */
+  @VersionColumn({ default: 1 })
+  version: number;
 }
