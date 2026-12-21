@@ -418,6 +418,18 @@ describe('apiClient', () => {
     );
   });
 
+  it('does not retry when a GET request is aborted', async () => {
+    const abortError = new DOMException('The operation was aborted.', 'AbortError');
+    fetchMock.mockRejectedValue(abortError);
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      apiClient.get('/items', { signal: controller.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   // ── URL construction ─────────────────────────────────────────────────────
 
   it('prepends the API_URL to the path', async () => {

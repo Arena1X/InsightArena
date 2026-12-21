@@ -1,6 +1,11 @@
 import { InputHTMLAttributes, ReactNode, TextareaHTMLAttributes } from "react";
 import { AlertCircle } from "lucide-react";
 
+export {
+  FormErrorSummary,
+  type FormErrorSummaryProps,
+} from "./form-error-summary";
+
 interface FormFieldProps {
   label?: string;
   error?: string;
