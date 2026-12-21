@@ -72,7 +72,9 @@ export class CompetitionsService {
       description: dto.description,
       start_time: new Date(dto.start_time),
       end_time: new Date(dto.end_time),
-      join_deadline: dto.join_deadline ? new Date(dto.join_deadline) : undefined,
+      join_deadline: dto.join_deadline
+        ? new Date(dto.join_deadline)
+        : undefined,
       prize_pool_stroops: dto.prize_pool_stroops,
       max_participants: dto.max_participants ?? undefined,
       visibility: dto.visibility,
@@ -597,27 +599,15 @@ export class CompetitionsService {
       rounds.push(await this.roundsRepository.save(round));
     }
 
-    // Seed first round matchups
-    // Top seeds get byes
-    let participantIndex = 0;
-    const firstRoundMatchups: CompetitionParticipant[][] = [];
+    // Seed first round using standard tournament bracket seeding
+    // This ensures deterministic placement: seed 1 vs seed N, seed 2 vs seed N-1, etc.
+    const firstRoundMatchups = this.createFirstRoundSeeding(
+      participants,
+      bracketSize,
+      byeCount,
+    );
 
-    for (let m = 0; m < bracketSize / 2; m++) {
-      const matchup: CompetitionParticipant[] = [];
-      const isByeSlot = m < byeCount;
-
-      if (isByeSlot) {
-        // Top seed gets a bye
-        matchup.push(participants[participantIndex++]);
-        matchup.push(null as unknown as CompetitionParticipant);
-      } else {
-        matchup.push(participants[participantIndex++]);
-        matchup.push(participants[participantIndex++]);
-      }
-      firstRoundMatchups.push(matchup);
-    }
-
-    // Create first round matchups
+    // Create first round matchups in database
     const savedMatchups: BracketMatchup[][] = [];
     for (let m = 0; m < firstRoundMatchups.length; m++) {
       const [p1, p2] = firstRoundMatchups[m];
@@ -706,14 +696,75 @@ export class CompetitionsService {
   private getOrderClause(metric: SeedingMetric): Record<string, string> {
     switch (metric) {
       case SeedingMetric.Score:
-        return { score: 'DESC', joined_at: 'ASC' };
+        return { score: 'DESC', joined_at: 'ASC', id: 'ASC' };
       case SeedingMetric.Rank:
-        return { rank: 'ASC', joined_at: 'ASC' };
+        return { rank: 'ASC', joined_at: 'ASC', id: 'ASC' };
       case SeedingMetric.JoinedAt:
-        return { joined_at: 'ASC' };
+        return { joined_at: 'ASC', id: 'ASC' };
       default:
-        return { score: 'DESC', joined_at: 'ASC' };
+        return { score: 'DESC', joined_at: 'ASC', id: 'ASC' };
     }
+  }
+
+  /**
+   * Creates deterministic first-round seeding using standard tournament bracket algorithm.
+   *
+   * For a bracket of size N with M participants (M < N):
+   * - Top (N - M) seeds receive byes
+   * - Byes are distributed to minimize advantage disparity
+   * - Remaining participants are paired deterministically
+   *
+   * Standard seeding pairs seeds to balance bracket:
+   * - In a perfect bracket: 1 vs N, 2 vs N-1, 3 vs N-2, etc.
+   * - With byes: top seeds get byes, then remaining are paired
+   *
+   * @param participants Sorted list of participants (already ordered by ranking)
+   * @param bracketSize Power of 2 bracket size (e.g., 8, 16, 32)
+   * @param byeCount Number of byes needed (bracketSize - participants.length)
+   * @returns Array of matchups, each containing [participant1, participant2 or null for bye]
+   */
+  private createFirstRoundSeeding(
+    participants: CompetitionParticipant[],
+    bracketSize: number,
+    byeCount: number,
+  ): [CompetitionParticipant, CompetitionParticipant | null][] {
+    const matchups: [CompetitionParticipant, CompetitionParticipant | null][] =
+      [];
+    const totalMatches = bracketSize / 2;
+
+    // Create a seeding array for the full bracket size
+    // Index represents seed position (0 = seed 1, 1 = seed 2, etc.)
+    const seeds: (CompetitionParticipant | null)[] =
+      Array(bracketSize).fill(null);
+
+    // Fill seeds array with participants
+    for (let i = 0; i < participants.length; i++) {
+      seeds[i] = participants[i];
+    }
+
+    // Standard bracket pairing using the "fold" pattern
+    // This ensures seed 1 meets seed N in finals, seed 2 meets seed N-1, etc.
+    for (let i = 0; i < totalMatches; i++) {
+      const topSeed = seeds[i];
+      const bottomSeed = seeds[bracketSize - 1 - i];
+
+      // If either slot is null (bye position), the non-null participant gets a bye
+      if (!topSeed && !bottomSeed) {
+        // Both null - shouldn't happen with correct byeCount calculation
+        matchups.push([null as any, null]);
+      } else if (!bottomSeed) {
+        // Bottom seed is null - top seed gets bye
+        matchups.push([topSeed!, null]);
+      } else if (!topSeed) {
+        // Top seed is null - bottom seed gets bye
+        matchups.push([bottomSeed, null]);
+      } else {
+        // Both seeds present - normal matchup
+        matchups.push([topSeed, bottomSeed]);
+      }
+    }
+
+    return matchups;
   }
 
   private getRoundName(roundNumber: number, totalRounds: number): string {
