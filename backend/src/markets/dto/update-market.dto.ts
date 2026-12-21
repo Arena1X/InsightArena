@@ -2,8 +2,11 @@ import {
   IsString,
   IsEnum,
   IsOptional,
+  IsNumber,
   MinLength,
   MaxLength,
+  Min,
+  Max,
 } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 import { MarketCategory } from './create-market.dto';
@@ -44,4 +47,18 @@ export class UpdateMarketDto {
   @IsOptional()
   @IsEnum(MarketCategory)
   category?: MarketCategory;
+
+  @ApiProperty({
+    description:
+      'Per-market slippage tolerance in basis points (0-5000). Set to null to use global default',
+    example: 100,
+    minimum: 0,
+    maximum: 5000,
+    required: false,
+  })
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(5000)
+  slippage_tolerance_bps?: number | null;
 }

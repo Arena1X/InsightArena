@@ -145,4 +145,18 @@ export class CreateMarketDto {
   })
   @IsBoolean()
   is_public: boolean;
+
+  @ApiProperty({
+    description:
+      'Per-market slippage tolerance in basis points (0-5000). If not set, uses global default of 0 bps (no tolerance)',
+    example: 100,
+    minimum: 0,
+    maximum: 5000,
+    required: false,
+  })
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(5000)
+  slippage_tolerance_bps?: number;
 }
