@@ -1,7 +1,12 @@
 import { renderHook, act } from '@testing-library/react';
 import { ReactNode } from 'react';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { ToastProvider, useToast } from '../ToastContext';
+import {
+  MAX_VISIBLE_TOASTS,
+  TOAST_DEDUP_WINDOW_MS,
+  ToastProvider,
+  useToast,
+} from '../ToastContext';
 
 function wrapper({ children }: { children: ReactNode }) {
   return <ToastProvider>{children}</ToastProvider>;
@@ -18,8 +23,14 @@ describe('Toast dedup', () => {
   it('deduplicates identical messages within the window', () => {
     const { result } = renderHook(() => useToast(), { wrapper });
 
-    const id1 = act(() => result.current.show({ description: 'Error occurred' }));
-    const id2 = act(() => result.current.show({ description: 'Error occurred' }));
+    let id1 = '';
+    let id2 = 'unset';
+    act(() => {
+      id1 = result.current.show({ description: 'Error occurred' });
+    });
+    act(() => {
+      id2 = result.current.show({ description: 'Error occurred' });
+    });
 
     expect(id1).toBeTruthy();
     expect(id2).toBe('');
@@ -29,13 +40,15 @@ describe('Toast dedup', () => {
   it('coalesces duplicate active messages even after the dedup window', () => {
     const { result } = renderHook(() => useToast(), { wrapper });
 
-    const id1 = act(() =>
-      result.current.show({ description: 'Persistent error', duration: 5000 }),
-    );
+    let id1 = '';
+    let id2 = 'unset';
+    act(() => {
+      id1 = result.current.show({ description: 'Persistent error', duration: 5000 });
+    });
     act(() => vi.advanceTimersByTime(4000));
-    const id2 = act(() =>
-      result.current.show({ description: 'Persistent error', duration: 5000 }),
-    );
+    act(() => {
+      id2 = result.current.show({ description: 'Persistent error', duration: 5000 });
+    });
 
     expect(id1).toBeTruthy();
     expect(id2).toBe('');
@@ -51,7 +64,10 @@ describe('Toast dedup', () => {
     });
     act(() => result.current.dismiss(id1));
     act(() => vi.advanceTimersByTime(4000));
-    const id2 = act(() => result.current.show({ description: 'Error occurred' }));
+    let id2 = '';
+    act(() => {
+      id2 = result.current.show({ description: 'Error occurred' });
+    });
 
     expect(id2).toBeTruthy();
     expect(result.current.toasts).toHaveLength(1);
@@ -108,6 +124,126 @@ describe('Toast cap and queue', () => {
     act(() => vi.advanceTimersByTime(5000));
     expect(result.current.toasts).toHaveLength(1);
     expect(result.current.toasts[0].description).toBe('Toast 6');
+  });
+});
+
+describe('Toast de-duplication and stacking limit (#2345)', () => {
+  it('collapses identical toasts fired within the window into one', () => {
+    const { result } = renderHook(() => useToast(), { wrapper });
+
+    act(() => {
+      for (let i = 0; i < 10; i++) {
+        result.current.error('Network error');
+      }
+    });
+
+    expect(result.current.toasts).toHaveLength(1);
+    expect(result.current.toasts[0].description).toBe('Network error');
+    expect(result.current.toasts[0].count).toBe(10);
+  });
+
+  it('does not collapse toasts that differ by variant or title', () => {
+    const { result } = renderHook(() => useToast(), { wrapper });
+
+    act(() => {
+      result.current.error('Saved');
+      result.current.success('Saved');
+      result.current.success('Saved', { title: 'Profile' });
+    });
+
+    expect(result.current.toasts).toHaveLength(3);
+  });
+
+  it('drops an identical toast re-fired within the window after the first was dismissed', () => {
+    const { result } = renderHook(() => useToast(), { wrapper });
+
+    let id = '';
+    act(() => {
+      id = result.current.show({ description: 'Copied' });
+    });
+    act(() => result.current.dismiss(id));
+    act(() => vi.advanceTimersByTime(TOAST_DEDUP_WINDOW_MS - 1));
+
+    let id2 = 'unset';
+    act(() => {
+      id2 = result.current.show({ description: 'Copied' });
+    });
+
+    expect(id2).toBe('');
+    expect(result.current.toasts).toHaveLength(0);
+  });
+
+  it('never shows more visible toasts than the cap', () => {
+    const { result } = renderHook(() => useToast(), { wrapper });
+
+    for (let i = 0; i < 20; i++) {
+      act(() => {
+        result.current.show({ description: `Message ${i}`, duration: 0 });
+      });
+      expect(result.current.toasts.length).toBeLessThanOrEqual(MAX_VISIBLE_TOASTS);
+    }
+
+    expect(result.current.toasts).toHaveLength(MAX_VISIBLE_TOASTS);
+  });
+
+  it('respects a custom maxVisible cap', () => {
+    const customWrapper = ({ children }: { children: ReactNode }) => (
+      <ToastProvider maxVisible={2}>{children}</ToastProvider>
+    );
+    const { result } = renderHook(() => useToast(), { wrapper: customWrapper });
+
+    act(() => {
+      for (let i = 0; i < 4; i++) {
+        result.current.show({ description: `Item ${i}`, duration: 0 });
+      }
+    });
+
+    expect(result.current.toasts.map((t) => t.description)).toEqual(['Item 0', 'Item 1']);
+  });
+
+  it('shows overflow toasts in FIFO order as room frees', () => {
+    const { result } = renderHook(() => useToast(), { wrapper });
+
+    const ids: string[] = [];
+    act(() => {
+      for (let i = 0; i < MAX_VISIBLE_TOASTS + 2; i++) {
+        ids.push(result.current.show({ description: `Queued ${i}`, duration: 0 }));
+      }
+    });
+
+    expect(result.current.toasts.map((t) => t.description)).not.toContain('Queued 5');
+
+    act(() => result.current.dismiss(ids[0]));
+    expect(result.current.toasts).toHaveLength(MAX_VISIBLE_TOASTS);
+    expect(result.current.toasts.at(-1)?.description).toBe('Queued 5');
+
+    act(() => result.current.dismiss(ids[1]));
+    expect(result.current.toasts.at(-1)?.description).toBe('Queued 6');
+
+    // Dismissing a still-queued toast removes it without promoting anything.
+    act(() => result.current.dismiss(ids[2]));
+    expect(result.current.toasts).toHaveLength(MAX_VISIBLE_TOASTS - 1);
+  });
+
+  it('collapses a duplicate into a queued toast instead of queueing it twice', () => {
+    const { result } = renderHook(() => useToast(), { wrapper });
+
+    const ids: string[] = [];
+    act(() => {
+      for (let i = 0; i < MAX_VISIBLE_TOASTS; i++) {
+        ids.push(result.current.show({ description: `Visible ${i}`, duration: 0 }));
+      }
+      result.current.show({ description: 'Overflow', duration: 0 });
+      result.current.show({ description: 'Overflow', duration: 0 });
+    });
+
+    act(() => result.current.dismiss(ids[0]));
+    act(() => result.current.dismiss(ids[1]));
+
+    const overflow = result.current.toasts.filter((t) => t.description === 'Overflow');
+    expect(overflow).toHaveLength(1);
+    expect(overflow[0].count).toBe(2);
+    expect(result.current.toasts).toHaveLength(MAX_VISIBLE_TOASTS - 1);
   });
 });
 
