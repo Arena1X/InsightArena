@@ -14,6 +14,7 @@ import { NotificationProvider } from "@/context/NotificationContext";
 import { PriceAlertProvider } from "@/context/PriceAlertContext";
 import { PredictionSlipProvider } from "@/context/PredictionSlipContext";
 import { PredictionSlipPanel, PredictionSlipFloatingButton } from "@/component/PredictionSlip";
+import { KeyboardShortcutsOverlay } from "@/component/KeyboardShortcutsOverlay";
 import { ThemeProvider } from "@/context/ThemeContext";
 
 import "./globals.css";
@@ -126,6 +127,7 @@ export default function RootLayout({
                           </div>
                           <PredictionSlipFloatingButton />
                           <PredictionSlipPanel />
+                          <KeyboardShortcutsOverlay />
                         </ConfirmProvider>
                       </PredictionSlipProvider>
                     </ToastProvider>
