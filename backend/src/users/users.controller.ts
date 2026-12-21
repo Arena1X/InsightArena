@@ -7,6 +7,7 @@ import {
   Param,
   Body,
   Query,
+  UseGuards,
   UsePipes,
   ValidationPipe,
   HttpCode,
@@ -17,13 +18,19 @@ import { ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { plainToInstance } from 'class-transformer';
 import { Public } from '../common/decorators/public.decorator';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
+import { OptionalJwtAuthGuard } from '../common/guards/optional-jwt-auth.guard';
 import {
   UsersService,
   computeProfileCompleteness,
 } from './users.service';
+import {
+  applyProfileVisibility,
+  resolveProfileVisibility,
+} from './profile-visibility';
 import { PublicUserDto } from './dto/public-user.dto';
 import { UserResponseDto } from './dto/user-response.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { UpdateProfileVisibilityDto } from './dto/update-profile-visibility.dto';
 import {
   UpdateUserPreferencesDto,
   UserPreferencesResponseDto,
@@ -230,25 +237,61 @@ export class UsersController {
     return this.toOwnProfileResponse(updated);
   }
 
+  @Patch('me/privacy')
+  @ApiBearerAuth()
+  @UsePipes(
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+    }),
+  )
+  @ApiOperation({ summary: 'Set which own profile fields are public/private' })
+  @ApiResponse({
+    status: 200,
+    description: 'Privacy settings updated successfully',
+    type: UserResponseDto,
+  })
+  @ApiResponse({ status: 400, description: 'Validation error' })
+  @ApiResponse({ status: 401, description: 'Unauthorized' })
+  async updateProfileVisibility(
+    @CurrentUser() user: User,
+    @Body() dto: UpdateProfileVisibilityDto,
+  ) {
+    const updated = await this.usersService.updateProfileVisibility(
+      user.id,
+      dto,
+    );
+    return this.toOwnProfileResponse(updated);
+  }
+
   private toOwnProfileResponse(user: User): UserResponseDto {
     const dto = plainToInstance(UserResponseDto, user, {
       excludeExtraneousValues: true,
     });
     dto.profile_completeness = computeProfileCompleteness(user);
+    dto.profile_visibility = resolveProfileVisibility(user);
     return dto;
   }
 
   @Get(':address')
   @Public()
-  async getPublicProfile(@Param('address') address: string) {
+  @UseGuards(OptionalJwtAuthGuard)
+  async getPublicProfile(
+    @Param('address') address: string,
+    @CurrentUser() viewer?: User,
+  ) {
     const user = await this.usersService.findByAddress(address);
-    return plainToInstance(PublicUserDto, user, {
-      excludeExtraneousValues: true,
-    });
+    return plainToInstance(
+      PublicUserDto,
+      applyProfileVisibility(user, viewer?.id),
+      { excludeExtraneousValues: true, exposeUnsetFields: false },
+    );
   }
 
   @Get(':address/predictions')
   @Public()
+  @UseGuards(OptionalJwtAuthGuard)
   @UsePipes(
     new ValidationPipe({ whitelist: true, forbidNonWhitelisted: false }),
   )
@@ -262,12 +305,18 @@ export class UsersController {
   async getPublicPredictions(
     @Param('address') address: string,
     @Query() query: ListUserPredictionsDto,
+    @CurrentUser() viewer?: User,
   ): Promise<PaginatedPublicUserPredictionsResponse> {
-    return this.usersService.findPublicPredictionsByAddress(address, query);
+    return this.usersService.findPublicPredictionsByAddress(
+      address,
+      query,
+      viewer?.id,
+    );
   }
 
   @Get(':address/markets')
   @Public()
+  @UseGuards(OptionalJwtAuthGuard)
   @UsePipes(
     new ValidationPipe({ whitelist: true, forbidNonWhitelisted: false }),
   )
@@ -277,19 +326,30 @@ export class UsersController {
   async getUserMarkets(
     @Param('address') address: string,
     @Query() query: ListUserMarketsDto,
+    @CurrentUser() viewer?: User,
   ): Promise<PaginatedUserMarketsResponse> {
-    return this.usersService.findMarketsByAddress(address, query);
+    return this.usersService.findMarketsByAddress(
+      address,
+      query,
+      viewer?.id,
+    );
   }
 
   @Get(':address/competitions')
   @Public()
+  @UseGuards(OptionalJwtAuthGuard)
   @ApiOperation({ summary: 'Get competitions a user has participated in' })
   @ApiResponse({ status: 200, description: 'List of competitions' })
   async getUserCompetitions(
     @Param('address') address: string,
     @Query() query: ListUserCompetitionsDto,
+    @CurrentUser() viewer?: User,
   ) {
-    return this.usersService.findUserCompetitions(address, query);
+    return this.usersService.findUserCompetitions(
+      address,
+      query,
+      viewer?.id,
+    );
   }
 
   @Get('me/export')
@@ -352,6 +412,7 @@ export class UsersController {
 
   @Get(':address/followers')
   @Public()
+  @UseGuards(OptionalJwtAuthGuard)
   @UsePipes(
     new ValidationPipe({ whitelist: true, forbidNonWhitelisted: false }),
   )
@@ -365,12 +426,14 @@ export class UsersController {
   async getFollowers(
     @Param('address') address: string,
     @Query() query: PaginationDto,
+    @CurrentUser() viewer?: User,
   ): Promise<FollowersListDto> {
-    return this.usersService.getFollowers(address, query);
+    return this.usersService.getFollowers(address, query, viewer?.id);
   }
 
   @Get(':address/following')
   @Public()
+  @UseGuards(OptionalJwtAuthGuard)
   @UsePipes(
     new ValidationPipe({ whitelist: true, forbidNonWhitelisted: false }),
   )
@@ -384,8 +447,9 @@ export class UsersController {
   async getFollowing(
     @Param('address') address: string,
     @Query() query: PaginationDto,
+    @CurrentUser() viewer?: User,
   ): Promise<FollowingListDto> {
-    return this.usersService.getFollowing(address, query);
+    return this.usersService.getFollowing(address, query, viewer?.id);
   }
 
   @Get(':address/follow-stats')
