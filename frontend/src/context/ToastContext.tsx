@@ -1,6 +1,14 @@
 "use client";
 
-import { createContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { ToastViewport } from "@/component/ui/toast";
 
@@ -18,10 +26,13 @@ export interface ToastOptions {
   };
 }
 
-export interface ToastItem extends Required<Pick<ToastOptions, "description" | "variant" | "duration">> {
+export interface ToastItem
+  extends Required<Pick<ToastOptions, "description" | "variant" | "duration">> {
   id: string;
   title?: string;
   action?: ToastOptions["action"];
+  /** How many identical toasts have been collapsed into this one (>= 1). */
+  count: number;
 }
 
 export interface ToastContextValue {
@@ -35,9 +46,12 @@ export interface ToastContextValue {
 
 export const ToastContext = createContext<ToastContextValue | null>(null);
 
-const DEFAULT_DURATION = 5000;
-const MAX_TOASTS = 5;
-const DEDUP_WINDOW_MS = 3000;
+export const DEFAULT_TOAST_DURATION = 5000;
+/** Maximum number of toasts visible at the same time. Overflow is queued. */
+export const MAX_VISIBLE_TOASTS = 5;
+/** Identical toasts shown within this window collapse into one. */
+export const TOAST_DEDUP_WINDOW_MS = 3000;
+const MAX_DEDUP_ENTRIES = 50;
 
 let idCounter = 0;
 function generateId() {
@@ -48,12 +62,40 @@ function generateId() {
   return `toast-${idCounter}-${Date.now()}`;
 }
 
-export function ToastProvider({ children }: { children: React.ReactNode }) {
+/** Two toasts are considered identical when variant, title and description match. */
+function toastKey(variant: ToastVariant, description: string, title?: string) {
+  return `${variant}\u0000${title ?? ""}\u0000${description}`;
+}
+
+function keyOf(toast: ToastItem) {
+  return toastKey(toast.variant, toast.description, toast.title);
+}
+
+interface ToastProviderProps {
+  children: React.ReactNode;
+  /** Override the visible-toast cap (defaults to MAX_VISIBLE_TOASTS). */
+  maxVisible?: number;
+  /** Override the de-duplication window (defaults to TOAST_DEDUP_WINDOW_MS). */
+  dedupWindowMs?: number;
+}
+
+export function ToastProvider({
+  children,
+  maxVisible = MAX_VISIBLE_TOASTS,
+  dedupWindowMs = TOAST_DEDUP_WINDOW_MS,
+}: ToastProviderProps) {
+  const cap = Math.max(1, maxVisible);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  // Refs mirror state so rapid synchronous calls see the latest values.
   const toastsRef = useRef<ToastItem[]>([]);
   const queueRef = useRef<ToastItem[]>([]);
   const timers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const recentMessages = useRef<Map<string, number>>(new Map());
+
+  const commitVisible = useCallback((next: ToastItem[]) => {
+    toastsRef.current = next;
+    setToasts(next);
+  }, []);
 
   const clearTimer = useCallback((id: string) => {
     const timer = timers.current.get(id);
@@ -84,17 +126,17 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      // Free the slot and promote queued toasts (FIFO) as capacity allows.
       const next = toastsRef.current.filter((toast) => toast.id !== id);
-      while (next.length < MAX_TOASTS && queueRef.current.length > 0) {
+      while (next.length < cap && queueRef.current.length > 0) {
         const promoted = queueRef.current.shift()!;
         next.push(promoted);
         scheduleDismissRef.current(promoted.id, promoted.duration);
       }
 
-      toastsRef.current = next;
-      setToasts(next);
+      commitVisible(next);
     },
-    [clearTimer],
+    [cap, clearTimer, commitVisible],
   );
 
   const scheduleDismiss = useCallback(
@@ -112,67 +154,68 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   const show = useCallback(
     (options: ToastOptions) => {
       const variant = options.variant ?? "info";
-      const description = options.description;
-      const duration = options.duration ?? DEFAULT_DURATION;
+      const { description, title } = options;
+      const duration = options.duration ?? DEFAULT_TOAST_DURATION;
+      const key = toastKey(variant, description, title);
       const now = Date.now();
 
-      // Coalesce duplicate active toasts (visible or queued)
-      const existingVisible = toastsRef.current.find(
-        (toast) => toast.description === description && toast.variant === variant,
-      );
+      // 1. Collapse into an identical toast that is still visible: bump its
+      //    count and restart its timer instead of stacking a new one.
+      const existingVisible = toastsRef.current.find((toast) => keyOf(toast) === key);
       if (existingVisible) {
-        recentMessages.current.set(description, now);
+        recentMessages.current.set(key, now);
+        commitVisible(
+          toastsRef.current.map((toast) =>
+            toast.id === existingVisible.id ? { ...toast, count: toast.count + 1 } : toast,
+          ),
+        );
         scheduleDismiss(existingVisible.id, duration);
         return "";
       }
 
-      const existingQueued = queueRef.current.find(
-        (toast) => toast.description === description && toast.variant === variant,
-      );
+      // 2. Collapse into an identical toast waiting in the queue.
+      const existingQueued = queueRef.current.find((toast) => keyOf(toast) === key);
       if (existingQueued) {
-        recentMessages.current.set(description, now);
+        recentMessages.current.set(key, now);
+        existingQueued.count += 1;
         return "";
       }
 
-      // Dedup: skip identical messages within the window
-      const lastSeen = recentMessages.current.get(description);
-      if (lastSeen && now - lastSeen < DEDUP_WINDOW_MS) {
+      // 3. Drop identical messages fired again within the dedup window.
+      const lastSeen = recentMessages.current.get(key);
+      if (lastSeen !== undefined && now - lastSeen < dedupWindowMs) {
         return "";
       }
+      recentMessages.current.set(key, now);
 
-      recentMessages.current.set(description, now);
-
-      // Clean old dedup entries
-      if (recentMessages.current.size > 50) {
+      if (recentMessages.current.size > MAX_DEDUP_ENTRIES) {
         for (const [msg, ts] of recentMessages.current) {
-          if (now - ts > DEDUP_WINDOW_MS) recentMessages.current.delete(msg);
+          if (now - ts >= dedupWindowMs) recentMessages.current.delete(msg);
         }
       }
 
       const id = generateId();
       const toast: ToastItem = {
         id,
-        title: options.title,
+        title,
         description,
         variant,
         duration,
         action: options.action,
+        count: 1,
       };
 
-      // Cap visible toasts and queue the rest
-      if (toastsRef.current.length >= MAX_TOASTS) {
+      // 4. Cap visible toasts; overflow waits in the queue until a slot frees.
+      if (toastsRef.current.length >= cap) {
         queueRef.current.push(toast);
         return id;
       }
 
-      const next = [...toastsRef.current, toast];
-      toastsRef.current = next;
-      setToasts(next);
-
+      commitVisible([...toastsRef.current, toast]);
       scheduleDismiss(id, duration);
       return id;
     },
-    [dismiss, scheduleDismiss],
+    [cap, dedupWindowMs, commitVisible, scheduleDismiss],
   );
 
   const pause = useCallback((id: string) => clearTimer(id), [clearTimer]);
@@ -208,4 +251,12 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       <ToastViewport toasts={toasts} onDismiss={dismiss} onPause={pause} onResume={resume} />
     </ToastContext.Provider>
   );
+}
+
+export function useToast(): ToastContextValue {
+  const context = useContext(ToastContext);
+  if (!context) {
+    throw new Error("useToast must be used within a ToastProvider");
+  }
+  return context;
 }

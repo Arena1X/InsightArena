@@ -1,4 +1,8 @@
+"use client";
+
 import React from "react";
+import { useModalA11y } from "@/hooks/useModalA11y";
+import { useRegisteredShortcuts } from "@/hooks/useKeyboardShortcuts";
 
 export interface ShortcutDisplay {
   key: string;
@@ -7,13 +11,18 @@ export interface ShortcutDisplay {
     ctrl?: boolean;
     shift?: boolean;
     alt?: boolean;
+    meta?: boolean;
   };
 }
 
 interface KeyboardShortcutsHelpProps {
   isOpen: boolean;
   onClose: () => void;
-  shortcuts: ShortcutDisplay[];
+  /**
+   * Optional explicit list of shortcuts. When omitted, the overlay reads
+   * directly from the live `useKeyboardShortcuts` registry so it stays in sync.
+   */
+  shortcuts?: ShortcutDisplay[];
 }
 
 const KeyboardShortcutsHelp: React.FC<KeyboardShortcutsHelpProps> = ({
@@ -21,13 +30,21 @@ const KeyboardShortcutsHelp: React.FC<KeyboardShortcutsHelpProps> = ({
   onClose,
   shortcuts,
 }) => {
+  const registeredShortcuts = useRegisteredShortcuts();
+  const { containerRef } = useModalA11y({ isOpen, onClose });
+
   if (!isOpen) return null;
+
+  const resolvedShortcuts = shortcuts ?? registeredShortcuts;
 
   const formatShortcut = (shortcut: ShortcutDisplay): string => {
     const parts: string[] = [];
-    
+
     if (shortcut.modifiers?.ctrl) {
       parts.push("Ctrl");
+    }
+    if (shortcut.modifiers?.meta) {
+      parts.push("Meta");
     }
     if (shortcut.modifiers?.shift) {
       parts.push("Shift");
@@ -35,14 +52,15 @@ const KeyboardShortcutsHelp: React.FC<KeyboardShortcutsHelpProps> = ({
     if (shortcut.modifiers?.alt) {
       parts.push("Alt");
     }
-    
+
     parts.push(shortcut.key.toUpperCase());
-    
+
     return parts.join(" + ");
   };
 
   return (
     <div
+      ref={containerRef}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70"
       onClick={onClose}
       role="dialog"
@@ -76,6 +94,7 @@ const KeyboardShortcutsHelp: React.FC<KeyboardShortcutsHelpProps> = ({
               strokeWidth="2"
               strokeLinecap="round"
               strokeLinejoin="round"
+              aria-hidden="true"
             >
               <line x1="18" y1="6" x2="6" y2="18" />
               <line x1="6" y1="6" x2="18" y2="18" />
@@ -89,9 +108,9 @@ const KeyboardShortcutsHelp: React.FC<KeyboardShortcutsHelpProps> = ({
         </p>
 
         <div className="space-y-3">
-          {shortcuts.map((shortcut, index) => (
+          {resolvedShortcuts.map((shortcut, index) => (
             <div
-              key={index}
+              key={`${shortcut.key}-${shortcut.description}-${index}`}
               className="flex items-center justify-between rounded-lg border border-gray-700 bg-[#252525] px-4 py-3 transition-colors hover:bg-[#2a2a2a]"
               data-testid="shortcut-item"
             >

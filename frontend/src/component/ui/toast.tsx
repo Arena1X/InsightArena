@@ -92,7 +92,17 @@ function ToastCard({
       <Icon className={cn("mt-0.5 h-5 w-5 shrink-0", iconClasses)} aria-hidden="true" />
       <div className="min-w-0 flex-1">
         {toast.title && <p className="text-sm font-semibold">{toast.title}</p>}
-        <p className="text-sm leading-snug break-words opacity-90">{toast.description}</p>
+        <p className="text-sm leading-snug break-words opacity-90">
+          {toast.description}
+          {toast.count > 1 && (
+            <span
+              className="ml-2 inline-flex items-center rounded-full border border-current px-1.5 text-[10px] font-semibold opacity-80"
+              aria-label={`Repeated ${toast.count} times`}
+            >
+              ×{toast.count}
+            </span>
+          )}
+        </p>
         {toast.action && (
           <button
             type="button"

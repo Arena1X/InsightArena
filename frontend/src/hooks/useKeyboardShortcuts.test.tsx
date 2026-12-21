@@ -1,6 +1,10 @@
-import { renderHook } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { useKeyboardShortcuts } from "./useKeyboardShortcuts";
+import {
+  getRegisteredShortcuts,
+  useKeyboardShortcuts,
+  useRegisteredShortcuts,
+} from "./useKeyboardShortcuts";
 
 describe("useKeyboardShortcuts", () => {
   let mockAction1: ReturnType<typeof vi.fn>;
@@ -252,5 +256,34 @@ describe("useKeyboardShortcuts", () => {
     window.dispatchEvent(event);
 
     expect(mockAction1).not.toHaveBeenCalled();
+  });
+
+  it("exposes active shortcuts in the registry and updates on mount/unmount", () => {
+    const { result: registry } = renderHook(() => useRegisteredShortcuts());
+    const initialCount = registry.current.length;
+
+    const { unmount } = renderHook(() =>
+      useKeyboardShortcuts({
+        shortcuts: [
+          { key: "x", description: "Registry action", action: mockAction1 },
+        ],
+        enabled: true,
+      })
+    );
+
+    expect(getRegisteredShortcuts()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ key: "x", description: "Registry action" }),
+      ])
+    );
+    expect(registry.current.length).toBe(initialCount + 1);
+
+    act(() => {
+      unmount();
+    });
+
+    expect(
+      getRegisteredShortcuts().some((s) => s.description === "Registry action")
+    ).toBe(false);
   });
 });

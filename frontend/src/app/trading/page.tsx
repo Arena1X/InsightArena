@@ -7,7 +7,7 @@ import StatsCards from "@/component/trading/StatsCards";
 import TradingTabs from "@/component/trading/TradingTabs";
 import MarketSearchBar from "@/component/trading/MarketSearchBar";
 import MarketList from "@/component/trading/MarketList";
-import KeyboardShortcutsHelp, { type ShortcutDisplay } from "@/component/trading/KeyboardShortcutsHelp";
+import KeyboardShortcutsHelp from "@/component/trading/KeyboardShortcutsHelp";
 import { useKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
 import Image from "next/image";
 import { cacheMarkets, getCachedMarkets } from "@/lib/marketsCache";
@@ -208,19 +208,6 @@ export default function TradingPage() {
     },
   ];
 
-  // Shortcuts for display in help overlay
-  const shortcutDisplays: ShortcutDisplay[] = [
-    { key: "?", description: "Show keyboard shortcuts" },
-    { key: "f", description: "Focus search" },
-    { key: "1", description: "Switch to Live Market tab" },
-    { key: "2", description: "Switch to Tournament tab" },
-    { key: "3", description: "Switch to Portfolio tab" },
-    { key: "4", description: "Switch to Leaderboards tab" },
-    { key: "t", description: "Trade first visible market" },
-    { key: "s", description: "Toggle favorite on first market" },
-    { key: "Escape", description: "Close overlays and clear search" },
-  ];
-
   useKeyboardShortcuts({ shortcuts, enabled: true });
 
   return (
@@ -228,7 +215,6 @@ export default function TradingPage() {
       <KeyboardShortcutsHelp
         isOpen={showShortcutsHelp}
         onClose={() => setShowShortcutsHelp(false)}
-        shortcuts={shortcutDisplays}
       />
       <div className="flex min-h-screen flex-col">
         <Header />
