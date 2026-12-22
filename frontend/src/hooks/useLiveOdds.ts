@@ -10,6 +10,7 @@ import { calculatePoolStats, type PoolStats } from "@/lib/utils";
 export type ConnectionStatus =
   | "connecting"
   | "connected"
+  | "reconnecting"
   | "disconnected"
   | "polling";
 
@@ -146,6 +147,7 @@ export function useLiveOdds(
   const attemptRef = useRef(0);
   const mountedRef = useRef(true);
   const closingRef = useRef(false);
+  const hasConnectedRef = useRef(false);
 
   const applyUpdate = useCallback((update: OddsUpdate) => {
     pendingUpdateRef.current = update;
@@ -202,10 +204,13 @@ export function useLiveOdds(
         reconnection: false,
       });
       socketRef.current = socket;
-      setStatus("connecting");
+      
+      // Use reconnecting state if we've successfully connected before
+      setStatus(hasConnectedRef.current ? "reconnecting" : "connecting");
 
       socket.on("connect", () => {
         if (!mountedRef.current) return;
+        hasConnectedRef.current = true;
         attemptRef.current = 0;
         setRetryCount(0);
         setRetryExhausted(false);
@@ -214,12 +219,28 @@ export function useLiveOdds(
         setStatus("connected");
       });
       socket.on("odds:update", (payload: RawOddsUpdate) => {
-        if (mountedRef.current) applyUpdate(normalizeOddsUpdate(id, payload));
+        if (mountedRef.current) {
+          const normalized = normalizeOddsUpdate(id, payload);
+          applyUpdate(normalized);
+          // Only clear stale flag when we receive valid odds data
+          if (
+            Number.isFinite(normalized.yesOdds) && 
+            normalized.yesOdds > 0 &&
+            Number.isFinite(normalized.noOdds) &&
+            normalized.noOdds > 0
+          ) {
+            setIsStale(false);
+          }
+        }
       });
       const handleFailure = (message: string) => {
         if (!mountedRef.current || closingRef.current) return;
         socket.disconnect();
         setError(message);
+        
+        // Mark odds as stale immediately when connection is lost
+        setIsStale(true);
+        
         attemptRef.current += 1;
         setRetryCount(attemptRef.current);
         const backoff = Math.min(
@@ -249,6 +270,8 @@ export function useLiveOdds(
 
   useEffect(() => {
     mountedRef.current = true;
+    hasConnectedRef.current = false;
+    
     if (!marketId || !token) {
       setOdds(null);
       setPool(null);
@@ -279,23 +302,44 @@ export function useLiveOdds(
   }, [marketId, token, connect, clearTimers, applyUpdate]);
 
   useEffect(() => {
-    if (status === "disconnected" || status === "connecting") {
+    // Mark stale during connection issues
+    if (status === "disconnected" || status === "connecting" || status === "reconnecting") {
       setIsStale(true);
       return;
     }
+    
+    // Don't auto-clear stale just because we're connected - wait for fresh data
+    if (status !== "connected" && status !== "polling") {
+      return;
+    }
+    
     const check = () => {
       if (lastUpdatedAt === null) {
-        setIsStale(false);
+        // No data yet, not stale but not fresh either - keep current state
         return;
       }
       const nowStale = Date.now() - lastUpdatedAt > STALE_THRESHOLD_MS;
-      setIsStale(nowStale);
+      
+      // Only set stale=true if data is old; never clear it here (only odds:update clears it)
+      if (nowStale) {
+        setIsStale(true);
+      }
 
       // Automatic fallback: fetch fresh data via HTTP if stale and not already polling
+      // Only fetch once per check cycle, don't create a loop
       if (nowStale && status === "connected" && marketId) {
         fetchOddsHttp(marketId).then((freshData) => {
           if (freshData && mountedRef.current) {
             applyUpdate(freshData);
+            // Clear stale after successful HTTP fetch
+            if (
+              Number.isFinite(freshData.yesOdds) &&
+              freshData.yesOdds > 0 &&
+              Number.isFinite(freshData.noOdds) &&
+              freshData.noOdds > 0
+            ) {
+              setIsStale(false);
+            }
           }
         });
       }
@@ -331,6 +375,7 @@ export function useLiveOdds(
     closingRef.current = true;
     socketRef.current?.disconnect();
     socketRef.current = null;
+    hasConnectedRef.current = false;
     attemptRef.current = 0;
     setRetryCount(0);
     setRetryExhausted(false);
