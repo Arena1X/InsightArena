@@ -42,7 +42,7 @@ describe("ConnectWalletModal", () => {
 
     beforeEach(() => {
         vi.clearAllMocks();
-        vi.useFakeTimers();
+        vi.useFakeTimers({ shouldAdvanceTime: true });
 
         // Default mock implementations
         mockRefreshSupportedWallets.mockResolvedValue([
@@ -108,8 +108,8 @@ describe("ConnectWalletModal", () => {
         );
 
         // Should show skeleton loaders initially
-        const skeletons = screen.getAllByRole("button", { name: "" });
-        expect(skeletons.length).toBeGreaterThan(0);
+        const skeletons = document.querySelectorAll(".animate-pulse");
+        expect(skeletons.length).toBe(3);
     });
 
     it("should show install button for unavailable wallets", async () => {
@@ -160,7 +160,7 @@ describe("ConnectWalletModal", () => {
         });
     });
 
-    it("should handle user rejection gracefully", async () => {
+    it("should show an actionable message and recovery options when user rejects connection", async () => {
         mockFetchAddress.mockRejectedValue(new Error("User cancelled the request"));
 
         render(
@@ -179,14 +179,19 @@ describe("ConnectWalletModal", () => {
         fireEvent.click(freighterButton!);
 
         await waitFor(() => {
-            expect(screen.getByText("Connecting wallet...")).toBeInTheDocument();
+            expect(screen.getByText("Connection Rejected")).toBeInTheDocument();
+            expect(
+                screen.getByText("You declined the connection request in your wallet.")
+            ).toBeInTheDocument();
+            expect(
+                screen.getByText(
+                    "Approve the connection prompt in your wallet extension, or switch to a different wallet"
+                )
+            ).toBeInTheDocument();
         });
 
-        // Should reset to idle state without showing error
-        await waitFor(() => {
-            expect(screen.getByText("Connect Your Wallet")).toBeInTheDocument();
-            expect(screen.queryByText("Connection Failed")).not.toBeInTheDocument();
-        });
+        expect(screen.getByText("Retry Connection")).toBeInTheDocument();
+        expect(screen.getByText("Switch Wallet")).toBeInTheDocument();
     });
 
     it("should show specific error for not installed wallet", async () => {
@@ -476,6 +481,112 @@ describe("ConnectWalletModal", () => {
         fireEvent.click(cancelButton);
 
         expect(mockOnClose).toHaveBeenCalled();
+
+        // Even if the in-flight promise settles later, it must not call onSuccess
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(mockOnSuccess).not.toHaveBeenCalled();
+    });
+
+    it("should allow switching wallets after a connection failure without getting stuck", async () => {
+        mockRefreshSupportedWallets.mockResolvedValue([
+            {
+                id: "freighter",
+                name: "Freighter",
+                icon: "https://example.com/freighter.png",
+                url: "https://www.freighter.app",
+                isAvailable: true,
+            },
+            {
+                id: "albedo",
+                name: "Albedo",
+                icon: "https://example.com/albedo.png",
+                url: "https://albedo.link",
+                isAvailable: true,
+            },
+        ]);
+
+        mockFetchAddress
+            .mockRejectedValueOnce(new Error("Wallet is locked"))
+            .mockResolvedValueOnce({ address: "GALBEDO123" });
+
+        render(
+            <ConnectWalletModal
+                isOpen={true}
+                onClose={mockOnClose}
+                onSuccess={mockOnSuccess}
+            />
+        );
+
+        await waitFor(() => {
+            expect(screen.getByText("Freighter")).toBeInTheDocument();
+        });
+
+        fireEvent.click(screen.getByText("Freighter").closest("button")!);
+
+        await waitFor(() => {
+            expect(screen.getByText("Wallet Locked")).toBeInTheDocument();
+        });
+
+        // Switch wallet returns to selection list
+        fireEvent.click(screen.getByText("Switch Wallet"));
+
+        await waitFor(() => {
+            expect(screen.getByText("Connect Your Wallet")).toBeInTheDocument();
+            expect(screen.getByText("Albedo")).toBeInTheDocument();
+        });
+
+        // Selecting another wallet succeeds cleanly
+        fireEvent.click(screen.getByText("Albedo").closest("button")!);
+
+        await waitFor(() => {
+            expect(screen.getByText("Wallet Connected!")).toBeInTheDocument();
+        });
+
+        await vi.advanceTimersByTimeAsync(1200);
+        expect(mockOnSuccess).toHaveBeenCalledWith("GALBEDO123", "albedo");
+    });
+
+    it("should reset modal state when closed and reopened after an error", async () => {
+        mockFetchAddress.mockRejectedValueOnce(new Error("Unexpected failure"));
+
+        const { rerender } = render(
+            <ConnectWalletModal
+                isOpen={true}
+                onClose={mockOnClose}
+                onSuccess={mockOnSuccess}
+            />
+        );
+
+        await waitFor(() => {
+            expect(screen.getByText("Freighter")).toBeInTheDocument();
+        });
+
+        fireEvent.click(screen.getByText("Freighter").closest("button")!);
+
+        await waitFor(() => {
+            expect(screen.getByText("Connection Failed")).toBeInTheDocument();
+        });
+
+        // Close externally and reopen
+        rerender(
+            <ConnectWalletModal
+                isOpen={false}
+                onClose={mockOnClose}
+                onSuccess={mockOnSuccess}
+            />
+        );
+        rerender(
+            <ConnectWalletModal
+                isOpen={true}
+                onClose={mockOnClose}
+                onSuccess={mockOnSuccess}
+            />
+        );
+
+        await waitFor(() => {
+            expect(screen.getByText("Connect Your Wallet")).toBeInTheDocument();
+            expect(screen.queryByText("Connection Failed")).not.toBeInTheDocument();
+        });
     });
 });
 
@@ -565,7 +676,7 @@ describe("ConnectWalletModal — accessibility (issue #1564)", () => {
     });
 
     it("restores focus to the triggering element after the modal closes", async () => {
-        vi.useFakeTimers();
+        vi.useFakeTimers({ shouldAdvanceTime: true });
 
         const triggerButton = document.createElement("button");
         triggerButton.textContent = "Open wallet";

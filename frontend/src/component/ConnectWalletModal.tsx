@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { X, Check, AlertCircle, ExternalLink } from "lucide-react";
 import { useModalA11y } from "@/hooks/useModalA11y";
 
@@ -51,6 +51,91 @@ const ERROR_TITLES: Record<ErrorType, string> = {
   connection_failed: "Connection Failed",
 };
 
+const ERROR_GUIDANCE: Record<ErrorType, string> = {
+  not_installed: "Install the wallet extension to continue, or switch to another wallet",
+  locked: "Unlock your wallet extension and click retry",
+  user_rejected: "Approve the connection prompt in your wallet extension, or switch to a different wallet",
+  wrong_network: "Open your wallet extension and switch to the Stellar Public network",
+  timeout: "Approve or dismiss any pending prompt in your wallet, then retry",
+  network_error: "Verify your internet connection and retry, or switch to another wallet",
+  connection_failed: "Check your wallet extension and retry, or switch to another wallet",
+};
+
+function categorizeWalletError(err: unknown): { type: ErrorType; message: string } {
+  if (err instanceof ConnectTimeoutError) {
+    return {
+      type: "timeout",
+      message: "The connection request took too long. Check your wallet extension for a pending prompt.",
+    };
+  }
+
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const msg = rawMessage.toLowerCase();
+
+  if (
+    msg.includes("cancel") ||
+    msg.includes("reject") ||
+    msg.includes("user closed") ||
+    msg.includes("denied") ||
+    msg.includes("declined")
+  ) {
+    return {
+      type: "user_rejected",
+      message: "You declined the connection request in your wallet.",
+    };
+  }
+
+  if (msg.includes("not installed") || msg.includes("not available") || msg.includes("no extension")) {
+    return {
+      type: "not_installed",
+      message: "Wallet extension is not installed",
+    };
+  }
+
+  if (msg.includes("locked") || msg.includes("unlock")) {
+    return {
+      type: "locked",
+      message: "Wallet is locked. Please unlock it and try again.",
+    };
+  }
+
+  if (
+    msg.includes("wrong network") ||
+    msg.includes("testnet") ||
+    msg.includes("public network") ||
+    (msg.includes("switch") && msg.includes("network"))
+  ) {
+    return {
+      type: "wrong_network",
+      message: "Please switch to the Stellar Public network in your wallet",
+    };
+  }
+
+  if (msg.includes("timed out") || msg.includes("timeout")) {
+    return {
+      type: "timeout",
+      message: "The connection request took too long. Check your wallet extension for a pending prompt.",
+    };
+  }
+
+  if (
+    err instanceof TypeError ||
+    msg.includes("network error") ||
+    msg.includes("failed to fetch") ||
+    msg.includes("fetch failed")
+  ) {
+    return {
+      type: "network_error",
+      message: "Network error. Please check your connection and try again.",
+    };
+  }
+
+  return {
+    type: "connection_failed",
+    message: err instanceof Error && err.message ? err.message : "Connection failed. Please try again.",
+  };
+}
+
 interface ConnectWalletModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -78,61 +163,92 @@ export default function ConnectWalletModal({
   const [connectedAddress, setConnectedAddress] = useState("");
   const [expandedFaq, setExpandedFaq] = useState(false);
   const [selectedWalletId, setSelectedWalletId] = useState<string | null>(null);
+  const [walletsLoading, setWalletsLoading] = useState(false);
+  const attemptIdRef = useRef(0);
+  const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearRedirectTimer = useCallback(() => {
+    if (redirectTimerRef.current !== null) {
+      clearTimeout(redirectTimerRef.current);
+      redirectTimerRef.current = null;
+    }
+  }, []);
+
+  const resetModal = useCallback(() => {
+    attemptIdRef.current += 1;
+    clearRedirectTimer();
+    setStep("idle");
+    setError("");
+    setErrorType(null);
+    setConnectedAddress("");
+    setSelectedWalletId(null);
+  }, [clearRedirectTimer]);
+
+  // Reset modal state when closed so reopening never lands in a stuck state
+  useEffect(() => {
+    if (!isOpen) {
+      resetModal();
+    }
+    return () => {
+      clearRedirectTimer();
+    };
+  }, [isOpen, resetModal, clearRedirectTimer]);
 
   // Load kit and detect installed wallets (client-only)
   useEffect(() => {
     if (typeof window === "undefined" || !isOpen) return;
 
     let cancelled = false;
+    setWalletsLoading(true);
 
     async function loadWallets() {
-      const [
-        { StellarWalletsKit },
-        { Networks },
-        { FreighterModule, FREIGHTER_ID },
-        { xBullModule },
-        { AlbedoModule },
-      ] = await Promise.all([
-        import("@creit-tech/stellar-wallets-kit/sdk"),
-        import("@creit-tech/stellar-wallets-kit/types"),
-        import("@creit-tech/stellar-wallets-kit/modules/freighter"),
-        import("@creit-tech/stellar-wallets-kit/modules/xbull"),
-        import("@creit-tech/stellar-wallets-kit/modules/albedo"),
-      ]);
+      try {
+        const [
+          { StellarWalletsKit },
+          { Networks },
+          { FreighterModule, FREIGHTER_ID },
+          { xBullModule },
+          { AlbedoModule },
+        ] = await Promise.all([
+          import("@creit-tech/stellar-wallets-kit/sdk"),
+          import("@creit-tech/stellar-wallets-kit/types"),
+          import("@creit-tech/stellar-wallets-kit/modules/freighter"),
+          import("@creit-tech/stellar-wallets-kit/modules/xbull"),
+          import("@creit-tech/stellar-wallets-kit/modules/albedo"),
+        ]);
 
-      StellarWalletsKit.init({
-        network: Networks.PUBLIC,
-        selectedWalletId: FREIGHTER_ID,
-        modules: [new FreighterModule(), new xBullModule(), new AlbedoModule()],
-      });
+        StellarWalletsKit.init({
+          network: Networks.PUBLIC,
+          selectedWalletId: FREIGHTER_ID,
+          modules: [new FreighterModule(), new xBullModule(), new AlbedoModule()],
+        });
 
-      const supported = await StellarWalletsKit.refreshSupportedWallets();
-      if (cancelled) return;
+        const supported = await StellarWalletsKit.refreshSupportedWallets();
+        if (cancelled) return;
 
-      setWallets(
-        supported.map((w) => ({
-          id: w.id,
-          name: w.name,
-          icon: w.icon,
-          url: w.url,
-          isAvailable: w.isAvailable,
-        })),
-      );
+        setWallets(
+          supported.map((w) => ({
+            id: w.id,
+            name: w.name,
+            icon: w.icon,
+            url: w.url,
+            isAvailable: w.isAvailable,
+          })),
+        );
+      } catch (err) {
+        console.error(err);
+      } finally {
+        if (!cancelled) {
+          setWalletsLoading(false);
+        }
+      }
     }
 
-    loadWallets().catch(console.error);
+    loadWallets();
     return () => {
       cancelled = true;
     };
   }, [isOpen]);
-
-  const resetModal = () => {
-    setStep("idle");
-    setError("");
-    setErrorType(null);
-    setConnectedAddress("");
-    setSelectedWalletId(null);
-  };
 
   const handleClose = () => {
     resetModal();
@@ -140,6 +256,10 @@ export default function ConnectWalletModal({
   };
 
   const handleWalletSelect = async (walletId: string) => {
+    attemptIdRef.current += 1;
+    const currentAttemptId = attemptIdRef.current;
+    clearRedirectTimer();
+
     setStep("connecting");
     setSelectedWalletId(walletId);
     setError("");
@@ -149,63 +269,34 @@ export default function ConnectWalletModal({
       const { StellarWalletsKit } =
         await import("@creit-tech/stellar-wallets-kit/sdk");
 
+      if (attemptIdRef.current !== currentAttemptId) return;
+
       StellarWalletsKit.setWallet(walletId);
       const { address } = await withTimeout(
         StellarWalletsKit.fetchAddress(),
         CONNECT_TIMEOUT_MS,
       );
 
+      if (attemptIdRef.current !== currentAttemptId) return;
+
+      if (!address) {
+        throw new Error("No wallet address was returned. Please try again.");
+      }
+
       setConnectedAddress(address);
       setStep("success");
 
       // Let WalletContext handle the redirect via onSuccess
-      setTimeout(() => {
+      redirectTimerRef.current = setTimeout(() => {
+        if (attemptIdRef.current !== currentAttemptId) return;
         onSuccess(address, walletId);
       }, 1200);
     } catch (err: unknown) {
-      if (err instanceof ConnectTimeoutError) {
-        setErrorType("timeout");
-        setError("The connection request took too long. Check your wallet extension for a pending prompt.");
-        setStep("error");
-        return;
-      }
+      if (attemptIdRef.current !== currentAttemptId) return;
 
-      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-
-      // Categorize errors
-      if (msg.includes("cancel") || msg.includes("reject") || msg.includes("user closed") || msg.includes("denied")) {
-        // User rejected - reset to idle to let them try again
-        resetModal();
-        return;
-      }
-
-      if (msg.includes("not installed") || msg.includes("not available")) {
-        setErrorType("not_installed");
-        setError("Wallet extension is not installed");
-      } else if (msg.includes("locked")) {
-        setErrorType("locked");
-        setError("Wallet is locked. Please unlock it and try again.");
-      } else if (
-        msg.includes("wrong network") ||
-        msg.includes("testnet") ||
-        msg.includes("public network") ||
-        (msg.includes("switch") && msg.includes("network"))
-      ) {
-        setErrorType("wrong_network");
-        setError("Please switch to the Stellar Public network in your wallet");
-      } else if (
-        err instanceof TypeError ||
-        msg.includes("network error") ||
-        msg.includes("failed to fetch") ||
-        msg.includes("fetch failed")
-      ) {
-        setErrorType("network_error");
-        setError("Network error. Please check your connection and try again.");
-      } else {
-        setErrorType("connection_failed");
-        setError(err instanceof Error ? err.message : "Connection failed. Please try again.");
-      }
-
+      const categorized = categorizeWalletError(err);
+      setErrorType(categorized.type);
+      setError(categorized.message);
       setStep("error");
     }
   };
@@ -252,14 +343,20 @@ export default function ConnectWalletModal({
             </div>
 
             <div className="space-y-3">
-              {wallets.length === 0
+              {walletsLoading && wallets.length === 0
                 ? Array.from({ length: 3 }).map((_, i) => (
                   <div
                     key={i}
                     className="h-[60px] w-full animate-pulse rounded-xl border border-white/5 bg-[#0a0f1a]"
                   />
                 ))
-                : wallets.map((wallet) => (
+                : wallets.length === 0
+                  ? (
+                    <div className="rounded-xl border border-white/10 bg-[#0a0f1a] px-4 py-5 text-center text-sm text-[#9aa4bc]">
+                      No supported wallets were detected. Refresh the page or install Freighter to continue.
+                    </div>
+                  )
+                  : wallets.map((wallet) => (
                   <button
                     key={wallet.id}
                     onClick={() =>
@@ -375,24 +472,9 @@ export default function ConnectWalletModal({
                 {ERROR_TITLES[errorType ?? "connection_failed"]}
               </h3>
               <p className="mt-2 text-sm text-[#9aa4bc]">{error}</p>
-
-              {errorType === "locked" && (
-                <p className="mt-3 text-xs text-[#4FD1C5]">
-                  Unlock your wallet extension and click retry
-                </p>
-              )}
-
-              {errorType === "wrong_network" && (
-                <p className="mt-3 text-xs text-[#4FD1C5]">
-                  Open your wallet extension and switch to the Stellar Public network
-                </p>
-              )}
-
-              {errorType === "timeout" && (
-                <p className="mt-3 text-xs text-[#4FD1C5]">
-                  Approve or dismiss any pending prompt in your wallet, then retry
-                </p>
-              )}
+              <p className="mt-3 text-xs text-[#4FD1C5]">
+                {ERROR_GUIDANCE[errorType ?? "connection_failed"]}
+              </p>
             </div>
             <div className="flex gap-3">
               {errorType === "not_installed" ? (
@@ -401,7 +483,7 @@ export default function ConnectWalletModal({
                     onClick={resetModal}
                     className="flex-1 rounded-xl border border-white/10 bg-[#0f172a] px-4 py-3 text-sm font-medium text-white hover:bg-white/5 transition"
                   >
-                    Back
+                    Switch Wallet
                   </button>
                   {selectedWalletId && (
                     <a
@@ -420,7 +502,7 @@ export default function ConnectWalletModal({
                     onClick={resetModal}
                     className="flex-1 rounded-xl border border-white/10 bg-[#0f172a] px-4 py-3 text-sm font-medium text-white hover:bg-white/5 transition"
                   >
-                    Cancel
+                    Switch Wallet
                   </button>
                   <button
                     onClick={handleRetry}
