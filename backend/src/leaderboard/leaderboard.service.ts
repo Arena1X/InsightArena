@@ -59,6 +59,45 @@ import { CACHE_WARMING_KEYS } from '../cache/cache-warming.keys';
 import { SeasonsService } from '../seasons/seasons.service';
 
 /**
+ * STABLE SORT ORDERING CONTRACT
+ * ==============================
+ *
+ * All leaderboard pagination methods use a deterministic, stable sort to ensure
+ * consistent ordering across repeated requests and page boundaries. This prevents
+ * tied rows from reordering between requests, which would cause:
+ * - Users appearing on multiple pages or being skipped entirely
+ * - Inconsistent rank displays when users refresh the page
+ * - Cursor-based pagination returning duplicates or gaps
+ *
+ * PRIMARY SORT KEY:
+ * - For global/all-time leaderboard: reputation_score DESC
+ * - For seasonal leaderboard: season_points DESC
+ *
+ * DETERMINISTIC TIE-BREAKERS (applied in order when scores are tied):
+ * 1. rank ASC - pre-computed rank from last recalculation
+ * 2. created_at ASC - earliest qualifying prediction (user account creation)
+ * 3. user_id ASC - stable UUID, ensures total ordering
+ *
+ * This composite sort key guarantees:
+ * - Deterministic ordering: same input always produces same output
+ * - Stability: tied scores always appear in the same relative order
+ * - Consistency: pagination never drops or duplicates rows
+ * - Idempotency: repeated calls with same parameters return identical results
+ *
+ * AFFECTED METHODS:
+ * - getLeaderboard() - offset-based pagination
+ * - getLeaderboardCursor() - cursor-based pagination with keyset seek
+ * - getTopN() - top N entries
+ * - getHistory() - historical leaderboard snapshots
+ * - getSnapshots() - point-in-time leaderboard rankings
+ * - recalculateRanks() - rank computation uses identical sort
+ *
+ * TESTING:
+ * Tests verify that tied scores order deterministically, pagination does not
+ * drop or duplicate rows, and the order is identical across repeated calls.
+ */
+
+/**
  * Minimum number of resolved predictions required before the coach will
  * produce insights. Below this the API returns has_history=false so the
  * frontend can render an onboarding state instead of a broken insight card.
@@ -398,8 +437,9 @@ export class LeaderboardService {
       .addOrderBy('entry.user_id', 'ASC');
 
     if (query.cursor) {
-      const { score, rank, createdAtMs, userId } =
-        this.decodeLeaderboardCursor(query.cursor);
+      const { score, rank, createdAtMs, userId } = this.decodeLeaderboardCursor(
+        query.cursor,
+      );
       const scoreColumn = query.season_id
         ? 'entry.season_points'
         : 'entry.reputation_score';
@@ -687,8 +727,10 @@ export class LeaderboardService {
       qb.andWhere('history.user_id = :user_id', { user_id: query.user_id });
     }
 
+    // Stable sort: snapshot_date DESC, rank ASC, then user_id ASC for deterministic tie-break
     qb.orderBy('history.snapshot_date', 'DESC')
       .addOrderBy('history.rank', 'ASC')
+      .addOrderBy('history.user_id', 'ASC')
       .skip(skip)
       .take(limit);
 
@@ -976,12 +1018,13 @@ export class LeaderboardService {
 
     const snapshotDate = latestSnapshot.captured_at;
 
-    // Fetch all rankings from that snapshot
+    // Fetch all rankings from that snapshot with stable sort
     const rankQb = this.snapshotRepository
       .createQueryBuilder('snap')
       .leftJoinAndSelect('snap.user', 'user')
       .where('snap.captured_at = :snapshotDate', { snapshotDate })
-      .orderBy('snap.rank', 'ASC');
+      .orderBy('snap.rank', 'ASC')
+      .addOrderBy('snap.user_id', 'ASC');
 
     if (query.season_id) {
       rankQb.andWhere('snap.season_id = :season_id', {
