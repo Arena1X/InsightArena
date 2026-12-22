@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 import { useCountdown, formatCountdown } from "@/hooks/useCountdown";
 
 export type CreatorEventStatus = "Active" | "Completed" | "Cancelled";
+export type EventTimingStatus = "Upcoming" | "Live" | "Ended";
 
 export interface CreatorEventCardProps {
   title: string;
@@ -16,6 +17,7 @@ export interface CreatorEventCardProps {
   participants: number;
   maxParticipants: number;
   status: CreatorEventStatus;
+  startsAt: string;
   endsAt: string;
   joined?: boolean;
   category?: string;
@@ -29,11 +31,43 @@ const statusColors: Record<CreatorEventStatus, string> = {
   Cancelled: "bg-rose-500/10 text-rose-300 border-rose-500/20",
 };
 
+const timingStatusColors: Record<EventTimingStatus, string> = {
+  Upcoming: "bg-blue-500/10 text-blue-300 border-blue-500/20",
+  Live: "bg-green-500/10 text-green-300 border-green-500/20",
+  Ended: "bg-gray-500/10 text-gray-300 border-gray-500/20",
+};
+
 const statusIcons: Record<CreatorEventStatus, typeof ShieldCheck> = {
   Active: ShieldCheck,
   Completed: CheckCircle,
   Cancelled: XCircle,
 };
+
+/**
+ * Determines the timing-based status of an event.
+ * Returns "Upcoming" if the event hasn't started,
+ * "Live" if it's currently running, or "Ended" if it has finished.
+ */
+function getEventTimingStatus(startsAt: string, endsAt: string): EventTimingStatus {
+  const now = Date.now();
+  const startTime = new Date(startsAt).getTime();
+  const endTime = new Date(endsAt).getTime();
+
+  // Handle invalid timestamps
+  if (!Number.isFinite(startTime) || !Number.isFinite(endTime)) {
+    return "Upcoming";
+  }
+
+  if (now < startTime) {
+    return "Upcoming";
+  }
+
+  if (now >= startTime && now <= endTime) {
+    return "Live";
+  }
+
+  return "Ended";
+}
 
 export default function EventCard({
   title,
@@ -43,6 +77,7 @@ export default function EventCard({
   participants,
   maxParticipants,
   status,
+  startsAt,
   endsAt,
   joined,
   category,
@@ -53,6 +88,7 @@ export default function EventCard({
   const [bannerError, setBannerError] = useState(false);
   const showBanner = Boolean(bannerUrl) && !bannerError;
   const countdown = useCountdown(endsAt);
+  const timingStatus = getEventTimingStatus(startsAt, endsAt);
 
   return (
     <div className="overflow-hidden rounded-3xl border border-white/10 bg-slate-950/80 shadow-xl shadow-black/20 transition hover:border-white/20 hover:shadow-white/5">
@@ -76,6 +112,12 @@ export default function EventCard({
               <span className={cn("inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-semibold uppercase tracking-wide", statusColors[status])}>
                 <StatusIcon className="h-3.5 w-3.5" />
                 {status}
+              </span>
+              <span 
+                className={cn("inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-semibold uppercase tracking-wide", timingStatusColors[timingStatus])}
+                data-testid="timing-status-badge"
+              >
+                {timingStatus}
               </span>
               {category && (
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/20 bg-violet-500/10 px-3 py-1 text-xs font-semibold text-violet-300">

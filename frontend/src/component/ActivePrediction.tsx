@@ -52,7 +52,7 @@ const predictions: Prediction[] = [
 ];
 
 function PredictionCard({ p }: { p: Prediction }) {
-  const { odds, status: oddsStatus } = useLiveOdds(
+  const { odds, status: oddsStatus, isStale } = useLiveOdds(
     p.marketLocked ? null : p.marketId,
   );
 
@@ -99,8 +99,16 @@ function PredictionCard({ p }: { p: Prediction }) {
             {formatPnlXlm(estimate.unrealizedPnl)}
           </span>
         </div>
-        {oddsStatus === "polling" || oddsStatus === "connecting" ? (
+        {oddsStatus === "reconnecting" ? (
+          <p className="text-xs text-amber-600 mt-1 font-medium">
+            Reconnecting to live odds...
+          </p>
+        ) : oddsStatus === "polling" || oddsStatus === "connecting" ? (
           <p className="text-xs text-gray-400 mt-1">Updating live odds…</p>
+        ) : isStale ? (
+          <p className="text-xs text-amber-500 mt-1">
+            Odds may be outdated
+          </p>
         ) : null}
       </div>
 
