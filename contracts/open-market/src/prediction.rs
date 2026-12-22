@@ -1867,3 +1867,123 @@ pub fn get_early_exit_fee_estimate(
 
     Ok((refund_amount, fee_amount))
 }
+
+
+/// caller) or the fee would be partially refunded to the payer.
+fn distribute_early_exit_fee_to_participants(
+    env: &Env,
+    market_id: u64,
+    withdrawing_predictor: &Address,
+    total_fee: i128,
+    total_remaining_pool: i128,
+) -> Result<(), InsightArenaError> {
+    if total_remaining_pool <= 0 {
+        return Ok(()); // No remaining participants or pool is empty
+    }
+
+    let predictors: Vec<Address> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::PredictorList(market_id))
+        .unwrap_or_else(|| Vec::new(env));
+
+    let mut accumulated_fees: i128 = 0;
+    let mut index: u32 = 0;
+
+    while index < predictors.len() {
+        if let Some(addr) = predictors.get(index) {
+            if &addr == withdrawing_predictor {
+                index += 1;
+                continue;
+            }
+            let pred_key = DataKey::Prediction(market_id, addr.clone());
+            if let Some(pred) = env.storage().persistent().get::<DataKey, Prediction>(&pred_key) {
+                // Calculate this participant's share of the fee
+                let fee_share = total_fee
+                    .checked_mul(pred.stake_amount)
+                    .ok_or(InsightArenaError::Overflow)?
+                    .checked_div(total_remaining_pool)
+                    .ok_or(InsightArenaError::Overflow)?;
+
+                if fee_share > 0 {
+                    accumulated_fees = accumulated_fees
+                        .checked_add(fee_share)
+                        .ok_or(InsightArenaError::Overflow)?;
+
+                    // Award the fee as additional stake (credited to their position)
+                    let mut updated_pred = pred.clone();
+                    updated_pred.stake_amount = updated_pred
+                        .stake_amount
+                        .checked_add(fee_share)
+                        .ok_or(InsightArenaError::Overflow)?;
+                    env.storage().persistent().set(&pred_key, &updated_pred);
+                    bump_prediction(env, market_id, &addr);
+                }
+            }
+        }
+        index += 1;
+    }
+
+    // Update market total_pool to reflect the fee redistribution
+    // (fees enter the pool from remaining participants' perspective)
+    let mut market: Market = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Market(market_id))
+        .ok_or(InsightArenaError::MarketNotFound)?;
+
+    market.total_pool = market
+        .total_pool
+        .checked_add(accumulated_fees)
+        .ok_or(InsightArenaError::Overflow)?;
+
+    env.storage()
+        .persistent()
+        .set(&DataKey::Market(market_id), &market);
+    bump_market(env, market_id);
+
+    Ok(())
+}
+
+fn emit_partial_withdrawal(
+    env: &Env,
+    market_id: u64,
+    predictor: &Address,
+    withdrawal_amount: i128,
+    fee_amount: i128,
+    refund_amount: i128,
+) {
+    env.events().publish(
+        (symbol_short!("pred"), symbol_short!("exit")),
+        (
+            market_id,
+            predictor.clone(),
+            withdrawal_amount,
+            fee_amount,
+            refund_amount,
+        ),
+    );
+}
+
+/// View the early-exit fee that would apply to a given withdrawal amount.
+pub fn get_early_exit_fee_estimate(
+    env: &Env,
+    withdrawal_amount: i128,
+) -> Result<(i128, i128), InsightArenaError> {
+    if withdrawal_amount <= 0 {
+        return Err(InsightArenaError::ZeroShareTransfer); // Reused: amount must be positive
+    }
+
+    let fee_bps = config::get_early_exit_fee_bps(env)?;
+    let fee_amount = withdrawal_amount
+        .checked_mul(fee_bps as i128)
+        .ok_or(InsightArenaError::Overflow)?
+        .checked_div(10_000)
+        .ok_or(InsightArenaError::Overflow)?;
+
+    let refund_amount = withdrawal_amount
+        .checked_sub(fee_amount)
+        .ok_or(InsightArenaError::Overflow)?;
+
+    Ok((refund_amount, fee_amount))
+}
