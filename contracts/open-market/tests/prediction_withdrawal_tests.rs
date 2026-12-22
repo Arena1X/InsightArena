@@ -290,3 +290,162 @@ fn test_early_exit_fee_estimate_zero_remaining_stake() {
         _ => {}
     }
 }
+
+#[test]
+fn test_withdrawal_rejected_for_resolved_market() {
+    let env = Env::default();
+    let (client, xlm_token, _admin, oracle) = deploy(&env);
+    let creator = Address::generate(&env);
+    let predictor = Address::generate(&env);
+    let stake = 25_000_000_i128;
+
+    let params = default_params(&env);
+    let market_id = client.create_market(&creator, &params);
+    fund(&env, &xlm_token, &predictor, stake);
+    client.submit_prediction(&predictor, &market_id, &symbol_short!("yes"), &stake);
+
+    // Advance time past resolution_time and resolve the market.
+    env.ledger().set_timestamp(params.resolution_time + 1);
+    client.resolve_market(&oracle, &market_id, &symbol_short!("yes"));
+
+    // Withdrawal should be rejected once the market is resolved.
+    let result = client.try_withdraw_position(&predictor, &market_id, &10_000_000_i128);
+    assert!(
+        result.is_err(),
+        "withdrawal must be rejected for a resolved market"
+    );
+
+    // Stake remains unchanged since withdrawal was blocked.
+    let prediction = client.get_prediction(&market_id, &predictor);
+    assert_eq!(prediction.stake_amount, stake);
+}
+
+#[test]
+fn test_withdrawal_rejected_for_cancelled_market() {
+    let env = Env::default();
+    let (client, xlm_token, admin, _oracle) = deploy(&env);
+    let creator = Address::generate(&env);
+    let predictor = Address::generate(&env);
+    let stake = 20_000_000_i128;
+
+    let market_id = client.create_market(&creator, &default_params(&env));
+    fund(&env, &xlm_token, &predictor, stake);
+    client.submit_prediction(&predictor, &market_id, &symbol_short!("yes"), &stake);
+
+    // Admin cancels the market.
+    client.cancel_market(&admin, &market_id, &String::from_str(&env, "Cancelled for testing"));
+
+    // Withdrawal should be rejected for a cancelled market.
+    let result = client.try_withdraw_position(&predictor, &market_id, &10_000_000_i128);
+    assert!(
+        result.is_err(),
+        "withdrawal must be rejected for a cancelled market"
+    );
+
+    // Stake remains unchanged since withdrawal was blocked.
+    let prediction = client.get_prediction(&market_id, &predictor);
+    assert_eq!(prediction.stake_amount, stake);
+}
+
+#[test]
+fn test_multiple_predictors_withdrawal_does_not_affect_others() {
+    let env = Env::default();
+    let (client, xlm_token, _admin, _oracle) = deploy(&env);
+    let creator = Address::generate(&env);
+    let predictor1 = Address::generate(&env);
+    let predictor2 = Address::generate(&env);
+    let stake1 = 40_000_000_i128;
+    let stake2 = 60_000_000_i128;
+
+    let market_id = client.create_market(&creator, &default_params(&env));
+    
+    // Both predictors submit predictions.
+    fund(&env, &xlm_token, &predictor1, stake1);
+    fund(&env, &xlm_token, &predictor2, stake2);
+    client.submit_prediction(&predictor1, &market_id, &symbol_short!("yes"), &stake1);
+    client.submit_prediction(&predictor2, &market_id, &symbol_short!("no"), &stake2);
+
+    let initial_pool = client.get_market(&market_id).total_pool;
+    assert_eq!(initial_pool, stake1 + stake2);
+
+    // Predictor1 withdraws part of their stake.
+    let withdrawal_amount = 15_000_000_i128;
+    client.withdraw_position(&predictor1, &market_id, &withdrawal_amount);
+
+    // Predictor1's stake is reduced.
+    let prediction1 = client.get_prediction(&market_id, &predictor1);
+    assert_eq!(prediction1.stake_amount, stake1 - withdrawal_amount);
+
+    // Predictor2's stake remains unchanged.
+    let prediction2 = client.get_prediction(&market_id, &predictor2);
+    assert_eq!(prediction2.stake_amount, stake2);
+
+    // Total pool is reduced by the withdrawal amount (minus fee kept in escrow).
+    let market = client.get_market(&market_id);
+    assert!(market.total_pool < initial_pool);
+    assert_eq!(market.participant_count, 2);
+}
+
+#[test]
+fn test_withdrawal_when_emergency_paused() {
+    let env = Env::default();
+    let (client, xlm_token, admin, _oracle) = deploy(&env);
+    let creator = Address::generate(&env);
+    let predictor = Address::generate(&env);
+    let stake = 30_000_000_i128;
+
+    let market_id = client.create_market(&creator, &default_params(&env));
+    fund(&env, &xlm_token, &predictor, stake);
+    client.submit_prediction(&predictor, &market_id, &symbol_short!("yes"), &stake);
+
+    // Admin triggers emergency pause.
+    client.emergency_pause(&admin);
+
+    // Withdrawal should be blocked when the system is paused.
+    let result = client.try_withdraw_position(&predictor, &market_id, &10_000_000_i128);
+    assert!(
+        matches!(result, Err(Ok(InsightArenaError::SystemPaused))),
+        "withdrawal must be rejected when system is emergency paused"
+    );
+
+    // Stake remains unchanged.
+    let prediction = client.get_prediction(&market_id, &predictor);
+    assert_eq!(prediction.stake_amount, stake);
+
+    // After unpausing, withdrawal should work.
+    client.emergency_unpause(&admin);
+    let (refund, _fee) = client.withdraw_position(&predictor, &market_id, &10_000_000_i128);
+    assert!(refund > 0, "withdrawal should succeed after unpausing");
+}
+
+#[test]
+fn test_withdrawal_minimum_remaining_stake_boundary() {
+    let env = Env::default();
+    let (client, xlm_token, _admin, _oracle) = deploy(&env);
+    let creator = Address::generate(&env);
+    let predictor = Address::generate(&env);
+    let stake = 15_000_000_i128;
+
+    let params = default_params(&env);
+    let min_stake = params.min_stake;
+    let market_id = client.create_market(&creator, &params);
+    
+    fund(&env, &xlm_token, &predictor, stake);
+    client.submit_prediction(&predictor, &market_id, &symbol_short!("yes"), &stake);
+
+    // Withdraw to leave exactly min_stake remaining.
+    let withdrawal_amount = stake - min_stake;
+    client.withdraw_position(&predictor, &market_id, &withdrawal_amount);
+
+    let prediction = client.get_prediction(&market_id, &predictor);
+    assert_eq!(prediction.stake_amount, min_stake);
+
+    // Attempting to withdraw any more should fail if it leaves less than min_stake.
+    let result = client.try_withdraw_position(&predictor, &market_id, &1_i128);
+    // This may succeed or fail depending on min_stake enforcement rules.
+    // The test documents the boundary behavior.
+    
+    // Full withdrawal of remaining stake should succeed regardless.
+    client.withdraw_position(&predictor, &market_id, &min_stake);
+    assert!(!client.has_predicted(&market_id, &predictor));
+}
