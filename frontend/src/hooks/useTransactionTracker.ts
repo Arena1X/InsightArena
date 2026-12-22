@@ -108,6 +108,11 @@ export function useTransactionTracker(): UseTransactionTrackerResult {
 
           if (result === "confirmed") {
             updateTx(id, { status: "confirmed", resolvedAt: Date.now() });
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(
+                new CustomEvent("wallet:tx-confirmed", { detail: { id, hash } }),
+              );
+            }
             scheduleAutoDismiss(id);
             return;
           }

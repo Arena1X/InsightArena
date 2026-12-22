@@ -1,6 +1,6 @@
-import { renderHook, waitFor } from "@testing-library/react";
+import { renderHook, waitFor, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { useWalletBalance } from "../useWalletBalance";
+import { useWalletBalance, WALLET_TX_CONFIRMED_EVENT } from "../useWalletBalance";
 
 // Mock the WalletContext
 const mockWalletContext = {
@@ -37,7 +37,7 @@ vi.mock("../useToast", () => ({
 describe("useWalletBalance", () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        vi.useFakeTimers();
+        vi.useFakeTimers({ shouldAdvanceTime: true });
         mockWalletContext.address = null;
         mockWalletContext.isAuthenticated = false;
     });
@@ -193,11 +193,13 @@ describe("useWalletBalance", () => {
             expect(result.current.balance).toEqual(mockBalance);
         });
 
-        // Second fetch fails
+        // Second fetch fails via manual refetch
         const networkError = new Error("Network error");
         mockApiGet.mockRejectedValueOnce(networkError);
 
-        vi.advanceTimersByTime(30000);
+        await act(async () => {
+            await result.current.refetch();
+        });
 
         await waitFor(() => {
             expect(mockToastError).toHaveBeenCalledWith("Failed to load wallet balance");
@@ -252,5 +254,76 @@ describe("useWalletBalance", () => {
 
         expect(result.current.balance).toBeNull();
         expect(result.current.error).toBeNull();
+    });
+
+    it("should trigger an immediate refresh on a tx confirmed event", async () => {
+        const initialBalance = {
+            address: "GTEST123",
+            balance: 1000,
+            displayCurrency: "XLM",
+        };
+        const updatedBalance = {
+            address: "GTEST123",
+            balance: 1250,
+            displayCurrency: "XLM",
+        };
+
+        mockApiGet
+            .mockResolvedValueOnce(initialBalance)
+            .mockResolvedValueOnce(updatedBalance);
+        mockWalletContext.address = "GTEST123";
+        mockWalletContext.isAuthenticated = true;
+
+        const { result } = renderHook(() => useWalletBalance());
+
+        await waitFor(() => {
+            expect(result.current.balance).toEqual(initialBalance);
+        });
+        expect(mockApiGet).toHaveBeenCalledTimes(1);
+
+        // Advance past debounce window so the tx event triggers immediately
+        vi.advanceTimersByTime(600);
+
+        act(() => {
+            window.dispatchEvent(new CustomEvent(WALLET_TX_CONFIRMED_EVENT));
+        });
+
+        await waitFor(() => {
+            expect(mockApiGet).toHaveBeenCalledTimes(2);
+            expect(result.current.balance).toEqual(updatedBalance);
+        });
+    });
+
+    it("should avoid redundant concurrent fetches", async () => {
+        let resolveFirst!: (val: { address: string; balance: number; displayCurrency: string }) => void;
+        const pendingPromise = new Promise<{ address: string; balance: number; displayCurrency: string }>((resolve) => {
+            resolveFirst = resolve;
+        });
+
+        mockApiGet.mockReturnValueOnce(pendingPromise);
+        mockWalletContext.address = "GTEST123";
+        mockWalletContext.isAuthenticated = true;
+
+        const { result } = renderHook(() => useWalletBalance());
+
+        await waitFor(() => {
+            expect(mockApiGet).toHaveBeenCalledTimes(1);
+        });
+
+        // Trigger concurrent refetch and tx event while initial request is still in flight
+        act(() => {
+            void result.current.refetch();
+            window.dispatchEvent(new CustomEvent(WALLET_TX_CONFIRMED_EVENT));
+        });
+
+        expect(mockApiGet).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            resolveFirst({ address: "GTEST123", balance: 500, displayCurrency: "XLM" });
+        });
+
+        await waitFor(() => {
+            expect(result.current.balance?.balance).toBe(500);
+        });
     });
 });

@@ -23,6 +23,7 @@ export function WalletBalanceDisplay() {
     <div
       className="relative flex items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-4 py-2"
       title={error || ""}
+      aria-busy={loading || isRefreshing}
     >
       {loading && !balance ? (
         <Loader2 className="h-4 w-4 animate-spin text-[#4FD1C5]" />
@@ -56,6 +57,7 @@ export function WalletBalanceDisplay() {
       {/* Subtle pulse indicator for background refresh */}
       {isRefreshing && balance && (
         <div
+          data-testid="balance-updating-indicator"
           className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-[#4FD1C5] animate-pulse"
           aria-hidden="true"
           title="Updating balance..."
