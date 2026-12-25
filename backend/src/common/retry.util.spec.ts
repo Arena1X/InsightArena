@@ -201,6 +201,45 @@ describe('retry.util', () => {
       expect(fn).toHaveBeenCalledTimes(5);
     });
 
+    it('should cap cumulative retry wait time with maxTotalWaitMs', async () => {
+      const delays: number[] = [];
+      const fn = jest.fn().mockRejectedValue(new Error('Transient'));
+      const isTransient = jest.fn().mockReturnValue(true);
+
+      await expect(
+        withRetry(fn, {
+          isTransient,
+          maxAttempts: 5,
+          baseDelayMs: 20,
+          maxTotalWaitMs: 30,
+          onRetry: (_err, _attempt, delayMs) => delays.push(delayMs),
+        }),
+      ).rejects.toThrow('Transient');
+
+      const totalWait = delays.reduce((sum, d) => sum + d, 0);
+      expect(totalWait).toBeLessThanOrEqual(30);
+      expect(fn.mock.calls.length).toBeLessThan(5);
+    });
+
+    it('should cap each individual retry delay with maxDelayMs', async () => {
+      const delays: number[] = [];
+      const fn = jest.fn().mockRejectedValue(new Error('Transient'));
+      const isTransient = jest.fn().mockReturnValue(true);
+
+      await expect(
+        withRetry(fn, {
+          isTransient,
+          maxAttempts: 4,
+          baseDelayMs: 50,
+          maxDelayMs: 10,
+          onRetry: (_err, _attempt, delayMs) => delays.push(delayMs),
+        }),
+      ).rejects.toThrow('Transient');
+
+      expect(delays).toHaveLength(3);
+      expect(delays.every((d) => d <= 10)).toBe(true);
+    });
+
     it('should return generic type correctly', async () => {
       interface Result {
         value: string;
