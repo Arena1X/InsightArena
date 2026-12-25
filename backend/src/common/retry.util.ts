@@ -12,6 +12,10 @@ export interface RetryOptions {
   maxAttempts?: number;
   /** Base delay in ms for the exponential backoff. Default 1000. */
   baseDelayMs?: number;
+  /** Optional cap on any single retry delay in ms. */
+  maxDelayMs?: number;
+  /** Optional cap on cumulative retry wait time across all attempts in ms. */
+  maxTotalWaitMs?: number;
   /** Classifies whether a thrown error is worth retrying. */
   isTransient: (error: unknown) => boolean;
   /** Called before each retry sleep, useful for logging. */
@@ -42,6 +46,7 @@ export async function withRetry<T>(
   const baseDelayMs = options.baseDelayMs ?? 1000;
 
   let lastError: unknown;
+  let totalWaitMs = 0;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       return await fn();
@@ -51,7 +56,18 @@ export async function withRetry<T>(
       if (isLastAttempt || !options.isTransient(error)) {
         throw error;
       }
-      const delayMs = computeBackoffDelay(baseDelayMs, attempt);
+      let delayMs = computeBackoffDelay(baseDelayMs, attempt);
+      if (options.maxDelayMs !== undefined) {
+        delayMs = Math.min(delayMs, Math.max(0, options.maxDelayMs));
+      }
+      if (options.maxTotalWaitMs !== undefined) {
+        const remaining = options.maxTotalWaitMs - totalWaitMs;
+        if (remaining <= 0) {
+          throw error;
+        }
+        delayMs = Math.min(delayMs, remaining);
+      }
+      totalWaitMs += delayMs;
       options.onRetry?.(error, attempt, delayMs);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }

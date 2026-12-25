@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   rpc as SorobanRpc,
+  Account,
   Contract,
   Keypair,
   TransactionBuilder,
@@ -11,6 +12,8 @@ import {
   Address,
   xdr,
 } from '@stellar/stellar-sdk';
+import { withRetry } from '../common/retry.util';
+import { isTransientSorobanError } from '../soroban/soroban.service';
 
 export interface ContractEvent {
   eventId: string;
@@ -121,6 +124,9 @@ export interface ContractConfig {
  * window, never indefinitely.
  */
 export const VERIFICATION_CACHE_TTL_MS = 30_000;
+const DEFAULT_RETRY_MAX_ATTEMPTS = 3;
+const DEFAULT_RETRY_BASE_DELAY_MS = 250;
+const DEFAULT_RETRY_MAX_WAIT_MS = 5_000;
 
 interface VerificationCacheEntry {
   value: boolean;
@@ -135,6 +141,9 @@ export class ContractService {
   private readonly rpcUrl: string;
   private readonly rpcServer: SorobanRpc.Server;
   private readonly networkPassphrase: string;
+  private readonly retryMaxAttempts: number;
+  private readonly retryBaseDelayMs: number;
+  private readonly retryMaxWaitMs: number;
 
   private readonly verificationCache = new Map<
     string,
@@ -156,6 +165,30 @@ export class ContractService {
     this.rpcServer = new SorobanRpc.Server(this.rpcUrl, {
       allowHttp: this.rpcUrl.startsWith('http://'),
     });
+
+    const rawMaxAttempts = Number(
+      this.configService.get<number | string>('CONTRACT_RETRY_MAX_ATTEMPTS'),
+    );
+    this.retryMaxAttempts =
+      Number.isFinite(rawMaxAttempts) && rawMaxAttempts >= 1
+        ? Math.floor(rawMaxAttempts)
+        : DEFAULT_RETRY_MAX_ATTEMPTS;
+
+    const rawBaseDelay = Number(
+      this.configService.get<number | string>('CONTRACT_RETRY_BASE_DELAY_MS'),
+    );
+    this.retryBaseDelayMs =
+      Number.isFinite(rawBaseDelay) && rawBaseDelay >= 0
+        ? rawBaseDelay
+        : DEFAULT_RETRY_BASE_DELAY_MS;
+
+    const rawMaxWait = Number(
+      this.configService.get<number | string>('CONTRACT_RETRY_MAX_WAIT_MS'),
+    );
+    this.retryMaxWaitMs =
+      Number.isFinite(rawMaxWait) && rawMaxWait >= 0
+        ? rawMaxWait
+        : DEFAULT_RETRY_MAX_WAIT_MS;
 
     if (!this.contractId) {
       this.logger.warn('ContractService: SOROBAN_CONTRACT_ID not configured');
@@ -366,7 +399,7 @@ export class ContractService {
       const operation = contract.call(method, ...params);
 
       const source = Keypair.random();
-      const account = new SorobanRpc.Account(source.publicKey(), '0');
+      const account = new Account(source.publicKey(), '0');
 
       const transaction = new TransactionBuilder(account, {
         fee: '100',
@@ -376,7 +409,22 @@ export class ContractService {
         .setTimeout(30)
         .build();
 
-      const simulation = await this.rpcServer.simulateTransaction(transaction);
+      const simulation = await withRetry(
+        () => this.rpcServer.simulateTransaction(transaction),
+        {
+          maxAttempts: this.retryMaxAttempts,
+          baseDelayMs: this.retryBaseDelayMs,
+          maxTotalWaitMs: this.retryMaxWaitMs,
+          isTransient: isTransientSorobanError,
+          onRetry: (error, attempt, delayMs) => {
+            this.logger.warn(
+              `ContractService.viewCall(${method}) transient error (attempt ${attempt + 1}/${this.retryMaxAttempts}), retrying in ${delayMs}ms: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          },
+        },
+      );
 
       if (SorobanRpc.Api.isSimulationError(simulation)) {
         this.logger.warn(
